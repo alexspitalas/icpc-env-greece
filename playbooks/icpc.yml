@@ -495,26 +495,45 @@
   when: icpc_partition.rc == 0
   block:
   - name: read GPT PARTUUID of the built-in ICPC partition (survives mkfs.vfat and prevents rogue USB LABEL=ICPC mounts)
-    shell: blkid -s PARTUUID -o value -L "ICPC"
-    register: icpc_partuuid
+    shell: |
+      DEV="{{ icpc_partition.stdout | trim }}"
+      PARTUUID="$(lsblk -dno PARTUUID "$DEV" 2>/dev/null | head -n1 | tr -d '[:space:]')"
+      if [ -z "$PARTUUID" ]; then
+        PARTUUID="$(blkid -s PARTUUID -o value "$DEV" 2>/dev/null | head -n1 | tr -d '[:space:]')"
+      fi
+      printf '%s\n' "$PARTUUID"
+    register: icpc_partuuid_cmd
     changed_when: false
     failed_when: false
+  - name: validate discovered ICPC PARTUUID
+    set_fact:
+      icpc_partuuid_valid: >-
+        {{
+          (icpc_partuuid_cmd.stdout | default('') | trim)
+          if (icpc_partuuid_cmd.stdout | default('') | trim) is match('^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{2}$')
+          else ''
+        }}
   - name: record ICPC partition PARTUUID for deleteUser.sh
-    when: icpc_partuuid.stdout | default('') | trim | length > 0
+    when: icpc_partuuid_valid | length > 0
     copy:
       dest: /icpc/ICPC_PARTUUID
-      content: "{{ icpc_partuuid.stdout | trim }}\n"
+      content: "{{ icpc_partuuid_valid }}\n"
       owner: root
       group: root
       mode: '0644'
+  - name: remove stale ICPC_PARTUUID file if PARTUUID could not be determined
+    when: icpc_partuuid_valid | length == 0
+    file:
+      path: /icpc/ICPC_PARTUUID
+      state: absent
   - name: create mountpoint
     file: path=/mnt/usbdrive state=directory
   - name: mount fat32 partition
     mount:
       path: /mnt/usbdrive
-      src: "{{ ('PARTUUID=' ~ (icpc_partuuid.stdout | trim)) if (icpc_partuuid.stdout | default('') | trim | length > 0) else 'LABEL=ICPC' }}"
+      src: "{{ ('PARTUUID=' ~ icpc_partuuid_valid) if (icpc_partuuid_valid | length > 0) else 'LABEL=ICPC' }}"
       fstype: vfat
-      opts: "defaults,nofail,noexec,nosuid,nodev,uid=contestant,gid=contestant"
+      opts: "defaults,nofail,x-systemd.device-timeout=5s,noexec,nosuid,nodev,uid=contestant,gid=contestant"
       state: present
 
 - name: Fix config ownership for contestant user

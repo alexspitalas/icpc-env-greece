@@ -8,8 +8,12 @@ sleep 5
 DISK=""
 if [[ -s /icpc/ICPC_PARTUUID ]]; then
     ICPC_PARTUUID="$(tr -d '[:space:]' < /icpc/ICPC_PARTUUID)"
-    if [[ -n "$ICPC_PARTUUID" ]]; then
-        DISK=$(blkid -t "PARTUUID=$ICPC_PARTUUID" -o device 2>/dev/null | head -n1 || true)
+    if [[ -n "$ICPC_PARTUUID" && "$ICPC_PARTUUID" =~ ^[0-9a-fA-F-]+$ ]]; then
+        if [[ -b "/dev/disk/by-partuuid/$ICPC_PARTUUID" ]]; then
+            DISK="$(readlink -f "/dev/disk/by-partuuid/$ICPC_PARTUUID")"
+        else
+            DISK=$(blkid -t "PARTUUID=$ICPC_PARTUUID" -o device 2>/dev/null | head -n1 || true)
+        fi
     fi
 else
     DISK=$(blkid -L "ICPC" 2>/dev/null || true)
