@@ -11,13 +11,15 @@ http_port [::1]:3128 ssl-bump generate-host-certificates=on tls-cert=/etc/squid/
 {% set extra_ssl_ports = [] -%}
 {% for raw_url in [judge_system_url | default(''), print_server_url | default('')] -%}
 {% set u = raw_url | trim -%}
-{% if u and '://' in u -%}
-{% set p = u | urlsplit('port') -%}
-{% set s = (u | urlsplit('scheme') | default('', true)) | lower -%}
+{% if u -%}
+{% set has_scheme = '://' in u -%}
+{% set u_norm = u if has_scheme else ('https://' ~ u) -%}
+{% set p = u_norm | urlsplit('port') -%}
+{% set s = (u | urlsplit('scheme') | default('', true)) | lower if has_scheme else '' -%}
 {% if p and (p | int) not in [80, 443, 8000, 8050, 8080, 8443] and (p | int) not in extra_safe_ports -%}
 {% set _ = extra_safe_ports.append(p | int) -%}
 {% endif -%}
-{% if p and s == 'https' and (p | int) not in [443, 8443] and (p | int) not in extra_ssl_ports -%}
+{% if p and (s == 'https' or not has_scheme) and (p | int) not in [443, 8443] and (p | int) not in extra_ssl_ports -%}
 {% set _ = extra_ssl_ports.append(p | int) -%}
 {% endif -%}
 {% endif -%}

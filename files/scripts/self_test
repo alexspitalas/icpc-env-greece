@@ -228,11 +228,29 @@ http_ok() {
     *) return 0 ;;
   esac
 }
-# $1 = result file, $2 = label, $3 = url
+# $1 = result file, $2 = label kind (e.g. "DOMjudge"), $3 = url (may omit http:// or https://)
 check_url_to_file() {
-  printf '%s\n%s\n' "$2" "$(proxy_http_code "$3")" > "$1"
+  local out="$1" kind="$2" raw="$3" display code fallback
+  case "$raw" in
+    [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
+      display="$raw"
+      code=$(proxy_http_code "$raw")
+      ;;
+    *)
+      display="https://$raw"
+      code=$(proxy_http_code "$display")
+      if ! http_ok "$code"; then
+        fallback=$(proxy_http_code "http://$raw")
+        if http_ok "$fallback"; then
+          code="$fallback"
+          display="http://$raw"
+        fi
+      fi
+      ;;
+  esac
+  printf '%s\n%s\n' "Testing access to $kind ($display) with proxy" "$code" > "$out"
 }
-# $1 = result file, $2 = domain (contest servers: try :8050 first, then fall back to :80)
+# $1 = result file, $2 = domain (contest servers: try :8050 first; other domains try https then http)
 check_domain_to_file() {
   local domain="$2" display code fallback
   if [ "$domain" = "grcpc.gr" ] || [ "$domain" = "150.140.142.30" ]; then
@@ -246,8 +264,15 @@ check_domain_to_file() {
       fi
     fi
   else
-    display="http://$domain"
+    display="https://$domain"
     code=$(proxy_http_code "$display/")
+    if ! http_ok "$code"; then
+      fallback=$(proxy_http_code "http://$domain/")
+      if http_ok "$fallback"; then
+        code="$fallback"
+        display="http://$domain"
+      fi
+    fi
   fi
   printf '%s\n%s\n' "Testing access to $display with proxy" "$code" > "$1"
 }
@@ -258,11 +283,11 @@ CONN_COUNT=0
 if [ -s /icpc/JUDGE_SYSTEM_URL ]; then
   DJURL="$(cat /icpc/JUDGE_SYSTEM_URL 2>/dev/null)"
   if [ "$DOMJUDGE_ENABLED" = "true" ]; then
-    DJLABEL="Testing access to DOMjudge ($DJURL) with proxy"
+    DJKIND="DOMjudge"
   else
-    DJLABEL="Testing access to Judge System ($DJURL) with proxy"
+    DJKIND="Judge System"
   fi
-  check_url_to_file "$CONN_TMP/$CONN_COUNT" "$DJLABEL" "$DJURL" &
+  check_url_to_file "$CONN_TMP/$CONN_COUNT" "$DJKIND" "$DJURL" &
   CONN_COUNT=$((CONN_COUNT + 1))
 fi
 

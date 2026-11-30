@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from whiptail import Whiptail
 from pathlib import Path
+import ipaddress
 import json
 import shutil
 from subprocess import PIPE, Popen, run, TimeoutExpired
@@ -218,12 +219,61 @@ def read_domjudge_credentials():
     return None, None
 
 
+def is_valid_judge_host(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.rstrip(".").split(".")
+    if not labels:
+        return False
+    for label in labels:
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(ch.isalnum() or ch == "-" for ch in label):
+            return False
+    return True
+
+
+def parse_judge_url(raw: str):
+    """Parse a judge URL with an optional http:// or https:// scheme.
+
+    Returns (parsed, explicit_scheme) or (None, False) if invalid.
+    """
+    s = (raw or "").replace("\r", "").replace("\n", "").strip()
+    if not s or any(ord(ch) <= 32 or ord(ch) == 127 or ch in {'"', "'", "\\"} for ch in s):
+        return None, False
+    if "://" in s:
+        parsed = urlparse(s)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None, False
+        explicit = True
+    else:
+        if s.startswith("/") or s.lower() in ("http:", "https:"):
+            return None, False
+        parsed = urlparse(f"https://{s}")
+        explicit = False
+
+    if not parsed.hostname or not is_valid_judge_host(parsed.hostname):
+        return None, False
+    if parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment:
+        return None, False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None, False
+    return parsed, explicit
+
+
 def needs_domjudge_setup() -> bool:
     if not is_domjudge_enabled():
         return False
     url = read_file("/icpc/JUDGE_SYSTEM_URL", "")
-    parsed = urlparse(url) if url else None
-    if not parsed or parsed.scheme not in ("http", "https") or not parsed.hostname:
+    parsed, _ = parse_judge_url(url)
+    if not parsed:
         return True
     username, password = read_domjudge_credentials()
     return not (username and password)
@@ -305,8 +355,8 @@ def configure_domjudge(
         return
 
     url = read_file("/icpc/JUDGE_SYSTEM_URL", "")
-    parsed = urlparse(url) if url else None
-    url_valid = bool(parsed and parsed.scheme in ("http", "https") and parsed.hostname)
+    parsed, _ = parse_judge_url(url)
+    url_valid = parsed is not None
     existing_user, existing_pass = read_domjudge_credentials()
 
     if not allow_url_edit and not url_valid:
@@ -346,7 +396,7 @@ def configure_domjudge(
             cancel_label = "Back" if return_to_confirm else "Cancel"
             entered_url, code = inputbox_step(
                 w,
-                msg="Enter the DOMjudge server URL (e.g. https://judge.example.com/):",
+                msg="Enter the DOMjudge server hostname or URL (e.g. judges.example.com or https://judge.example.com/):",
                 default=url_input,
                 cancel_label=cancel_label,
             )
@@ -358,10 +408,10 @@ def configure_domjudge(
                     continue
                 return
             entered_url = entered_url.replace("\r", "").replace("\n", "").strip()
-            p = urlparse(entered_url) if entered_url else None
-            if not p or p.scheme not in ("http", "https") or not p.hostname:
+            p, _ = parse_judge_url(entered_url)
+            if not p:
                 url_input = entered_url
-                w.msgbox("Please enter a valid http:// or https:// DOMjudge URL.")
+                w.msgbox("Please enter a valid DOMjudge hostname or http(s):// URL.")
                 continue
             url = entered_url
             url_input = url

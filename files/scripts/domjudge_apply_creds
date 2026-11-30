@@ -27,6 +27,157 @@ import time
 from urllib.parse import urlparse
 
 
+def is_valid_judge_host(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.rstrip(".").split(".")
+    if not labels:
+        return False
+    for label in labels:
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(ch.isalnum() or ch == "-" for ch in label):
+            return False
+    return True
+
+
+def parse_judge_url(raw: str):
+    """Parse a judge URL with an optional http:// or https:// scheme.
+
+    Returns (parsed, explicit_scheme) or (None, False) if invalid.
+    """
+    s = (raw or "").replace("\r", "").replace("\n", "").strip()
+    if not s or any(ord(ch) <= 32 or ord(ch) == 127 or ch in {'"', "'", "\\"} for ch in s):
+        return None, False
+    if "://" in s:
+        parsed = urlparse(s)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None, False
+        explicit = True
+    else:
+        if s.startswith("/") or s.lower() in ("http:", "https:"):
+            return None, False
+        parsed = urlparse(f"https://{s}")
+        explicit = False
+
+    if not parsed.hostname or not is_valid_judge_host(parsed.hostname):
+        return None, False
+    if parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment:
+        return None, False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None, False
+    return parsed, explicit
+
+
+def format_netloc(parsed, scheme: str = "") -> str:
+    """Return canonical lowercase host[:port] matching browser/Squid request URLs."""
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    if port is not None:
+        s = (scheme or "").lower()
+        if (s == "http" and port == 80) or (s == "https" and port == 443):
+            return host
+        return f"{host}:{port}"
+    return host
+
+
+def default_scheme_for_port(port) -> str:
+    if port in (80, 8000, 8050, 8080):
+        return "http"
+    return "https"
+
+
+def detect_judge_scheme(parsed, deadline: float = 3.0) -> str:
+    """Best-effort probe to detect whether a schemeless judge server uses https or http.
+
+    Probes https and http in parallel daemon threads bounded by a hard deadline so
+    unreachable DNS never stalls boot or image builds.
+    """
+    if parsed.port == 80:
+        return "http"
+    if parsed.port == 443:
+        return "https"
+    if os.environ.get("ICPC_SKIP_URL_PROBE", "").strip().lower() in ("1", "true", "yes"):
+        return default_scheme_for_port(parsed.port)
+
+    try:
+        import requests
+        import urllib3
+
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:
+        return default_scheme_for_port(parsed.port)
+
+    results = {}
+    done = threading.Event()
+
+    def probe(scheme: str):
+        try:
+            target = f"{format_netloc(parsed, scheme=scheme)}{parsed.path}".rstrip("/")
+            url = f"{scheme}://{target}/"
+            with requests.get(
+                url,
+                allow_redirects=False,
+                timeout=min(2.5, deadline),
+                verify=False,
+                stream=True,
+                proxies={"http": None, "https": None},
+            ) as resp:
+                results[scheme] = (resp.status_code, resp.headers.get("Location", ""))
+        except Exception:
+            results[scheme] = None
+        finally:
+            https_val = results.get("https")
+            if https_val is not None and https_val[0] < 500:
+                done.set()
+            elif "https" in results and "http" in results:
+                done.set()
+
+    for scheme in ("https", "http"):
+        threading.Thread(target=probe, args=(scheme,), daemon=True).start()
+
+    done.wait(deadline)
+
+    https_res = results.get("https")
+    if https_res is not None and https_res[0] < 500:
+        return "https"
+
+    http_res = results.get("http")
+    if http_res is not None and http_res[0] < 500:
+        status, location = http_res
+        if status in (301, 302, 303, 307, 308) and location.lower().startswith("https://"):
+            return "https"
+        return "http"
+
+    return default_scheme_for_port(parsed.port)
+
+
+def resolve_effective_judge_url(raw_url: str):
+    """Parse raw_url and return (parsed, explicit_scheme, effective_url).
+
+    When raw_url omits http:// or https://, probes the server to determine the active scheme
+    and returns a concrete URL with scheme for tools that require one (submit, guide, bookmarks).
+    """
+    parsed, explicit_scheme = parse_judge_url(raw_url)
+    if not parsed:
+        return None, False, ""
+    if explicit_scheme:
+        scheme = parsed.scheme.lower()
+    else:
+        scheme = detect_judge_scheme(parsed)
+    target = f"{format_netloc(parsed, scheme=scheme)}{parsed.path}".rstrip("/")
+    return parsed, explicit_scheme, f"{scheme}://{target}"
+
+
 def resolve_domjudge_team_name(domjudge_url: str, username: str, password: str, deadline: float = 3.0) -> str:
     """Best-effort lookup of team display name via DOMjudge /api/user; falls back to username.
 
@@ -38,9 +189,17 @@ def resolve_domjudge_team_name(domjudge_url: str, username: str, password: str, 
     def worker():
         try:
             import requests
+            import urllib3
 
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             api_url = domjudge_url.rstrip("/") + "/api/user"
-            resp = requests.get(api_url, auth=(username, password), timeout=2)
+            resp = requests.get(
+                api_url,
+                auth=(username, password),
+                timeout=2,
+                verify=False,
+                proxies={"http": None, "https": None},
+            )
             if resp.status_code == 200:
                 info = resp.json()
                 if isinstance(info, dict):
@@ -169,6 +328,53 @@ def lookup_uid_gid(user: str, group: str):
     return uid, gid
 
 
+def sync_firefox_domjudge_bookmark(effective_url: str, enabled: bool, icpc_dir: Path):
+    if not enabled or not effective_url:
+        return
+    env_paths = os.environ.get("FIREFOX_POLICIES_PATHS")
+    if env_paths is not None:
+        policy_paths = [Path(p) for p in env_paths.split(":") if p]
+    elif icpc_dir == Path("/icpc"):
+        policy_paths = [
+            Path("/etc/firefox/policies/policies.json"),
+            Path("/usr/lib/firefox/distribution/policies.json"),
+        ]
+    else:
+        policy_paths = []
+
+    for policy_path in policy_paths:
+        if not policy_path.is_file():
+            continue
+        try:
+            data = json.loads(policy_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        policies = data.get("policies")
+        if not isinstance(policies, dict):
+            continue
+        bookmarks = policies.get("Bookmarks")
+        if not isinstance(bookmarks, list):
+            bookmarks = []
+            policies["Bookmarks"] = bookmarks
+
+        updated = False
+        found = False
+        for entry in bookmarks:
+            if isinstance(entry, dict) and str(entry.get("Title", "")).lower() == "domjudge":
+                found = True
+                if entry.get("URL") != effective_url:
+                    entry["URL"] = effective_url
+                    updated = True
+                break
+        if not found:
+            bookmarks.append({"Title": "DOMjudge", "URL": effective_url, "Placement": "toolbar"})
+            updated = True
+        if updated:
+            write_if_changed(policy_path, json.dumps(data, indent=2) + "\n", 0o644, 0, 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Apply DOMjudge credentials and environment settings.")
     parser.add_argument("--reload-squid", action="store_true", help="Restart squid if running and its config changed.")
@@ -183,11 +389,11 @@ def main():
     enabled = read_text_stripped(icpc_dir / "DOMJUDGE_ENABLED").lower() == "true"
     domjudge_contest = read_text_stripped(icpc_dir / "DOMJUDGE_CONTEST")
     judge_system_url = read_text_stripped(icpc_dir / "JUDGE_SYSTEM_URL")
-    domjudge_url = judge_system_url
+    parsed_url, explicit_scheme, effective_url = resolve_effective_judge_url(judge_system_url)
 
     if guide_dir.exists():
         guide_cfg = {
-            "judgeUrl": judge_system_url,
+            "judgeUrl": effective_url or judge_system_url,
             "judgeLabel": "Judge System",
             "domjudgeEnabled": enabled,
         }
@@ -198,6 +404,8 @@ def main():
             0,
             0,
         )
+
+    sync_firefox_domjudge_bookmark(effective_url, enabled, icpc_dir)
 
     profile_path = profile_d_dir / "domjudge.sh"
     netrc_path = contestant_home / ".netrc"
@@ -220,25 +428,24 @@ def main():
             squid_changed = write_if_changed(autologin_path, "# Placeholder\n", 0o640, 0, proxy_gid) or squid_changed
     else:
         profile_lines = ["# Auto-generated by domjudge_apply_creds"]
-        if domjudge_url:
-            submit_url = domjudge_url.rstrip("/") + "/"
+        if effective_url:
+            submit_url = effective_url.rstrip("/") + "/"
             profile_lines.append(f"export SUBMITBASEURL={shlex.quote(submit_url)}")
         if domjudge_contest:
             profile_lines.append(f"export SUBMITCONTEST={shlex.quote(domjudge_contest)}")
         write_if_changed(profile_path, "\n".join(profile_lines) + "\n", 0o644, 0, 0)
 
         username, password = read_credentials(icpc_dir / "domjudge_credentials")
-        parsed_url = urlparse(domjudge_url) if domjudge_url else None
         hostname = parsed_url.hostname if parsed_url else None
 
-        if username and password and hostname:
-            if acl_path.exists():
-                squid_changed = ensure_allowed_domain(acl_path, hostname) or squid_changed
+        if hostname and acl_path.exists():
+            squid_changed = ensure_allowed_domain(acl_path, hostname) or squid_changed
 
+        if username and password and hostname and effective_url:
             print_team_path = icpc_dir / "PRINT_TEAM"
             team_display = read_text_stripped(print_team_path)
             if not team_display:
-                team_display = resolve_domjudge_team_name(domjudge_url, username, password)
+                team_display = resolve_domjudge_team_name(effective_url, username, password)
                 write_if_changed(print_team_path, team_display + "\n", 0o644, 0, 0)
             write_if_changed(icpc_dir / "TEAMID", username + "\n", 0o644, 0, 0)
             write_if_changed(icpc_dir / "TEAMNAME", team_display + "\n", 0o644, 0, 0)
@@ -246,10 +453,19 @@ def main():
 
             if autologin_path.parent.exists():
                 prev_autologin = autologin_path.read_text(encoding="utf-8") if autologin_path.exists() else "# Placeholder\n"
-                base_no_slash = domjudge_url.rstrip("/")
-                escaped_base = escape_ere(base_no_slash)
-                login_regex = f"^{escaped_base}/login($|\\?)"
-                api_regex = f"^{escaped_base}/api(/|$|\\?)"
+                if (explicit_scheme and parsed_url.scheme.lower() == "https") or (not explicit_scheme and parsed_url.port == 443):
+                    scheme_regex = "https"
+                    netloc_scheme = "https"
+                elif not explicit_scheme and parsed_url.port == 80:
+                    scheme_regex = "http"
+                    netloc_scheme = "http"
+                else:
+                    scheme_regex = "https?"
+                    netloc_scheme = parsed_url.scheme.lower() if explicit_scheme else ""
+                target_no_slash = f"{format_netloc(parsed_url, scheme=netloc_scheme)}{parsed_url.path}".rstrip("/")
+                escaped_target = escape_ere(target_no_slash)
+                login_regex = f"^{scheme_regex}://{escaped_target}/login($|\\?)"
+                api_regex = f"^{scheme_regex}://{escaped_target}/api(/|$|\\?)"
                 b64_pass = base64.b64encode(password.encode("utf-8")).decode("ascii")
                 b64_basic = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
                 autologin_content = (

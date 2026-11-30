@@ -307,8 +307,16 @@
       {%- set base = firefox_default_policies | combine(firefox_policies) -%}
       {%- set bookmarks = base.Bookmarks | default([]) -%}
       {%- set has_dj = bookmarks | selectattr('Title', 'defined') | selectattr('Title', 'match', '(?i)^domjudge$') | list | length > 0 -%}
-      {%- if (domjudge_enabled | default(false)) and (judge_system_url | default('') | trim | length > 0) and (not has_dj) -%}
-        {{ base | combine({'Bookmarks': bookmarks + [{'Title': 'DOMjudge', 'URL': (judge_system_url | trim), 'Placement': 'toolbar'}]}) }}
+      {%- set js_raw = judge_system_url | default('') | trim -%}
+      {%- if js_raw -%}
+        {%- set js_has_scheme = '://' in js_raw -%}
+        {%- set js_port = ((js_raw if js_has_scheme else ('https://' ~ js_raw)) | urlsplit('port')) | default(none, true) -%}
+        {%- set js_bookmark_url = js_raw if js_has_scheme else (('http://' if (js_port and (js_port | int) in [80, 8000, 8050, 8080]) else 'https://') ~ js_raw) -%}
+      {%- else -%}
+        {%- set js_bookmark_url = '' -%}
+      {%- endif -%}
+      {%- if (domjudge_enabled | default(false)) and (js_bookmark_url | length > 0) and (not has_dj) -%}
+        {{ base | combine({'Bookmarks': bookmarks + [{'Title': 'DOMjudge', 'URL': js_bookmark_url, 'Placement': 'toolbar'}]}) }}
       {%- else -%}
         {{ base }}
       {%- endif -%}

@@ -15,7 +15,8 @@
       {% for domain in allowed_domains %}
       .{{ domain }}
       {% endfor %}
-      {% set js_host = (judge_system_url | default('') | trim | urlsplit('hostname')) | default('', true) %}
+      {% set js_raw = judge_system_url | default('') | trim %}
+      {% set js_host = ((js_raw if '://' in js_raw else ('https://' ~ js_raw)) | urlsplit('hostname')) | default('', true) if js_raw else '' %}
       {% if js_host %}
       {% set js_covered = namespace(found=false) %}
       {% for d in allowed_domains %}

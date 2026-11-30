@@ -81,9 +81,11 @@ auth_token_domains:
 squid_autologin_urls: []
   # - ^http://ser2019.cloudcontest.org/login
 
-# URL of the contest judging system (used by the "Judge System" button in the Firefox
-# guide, and as the DOMjudge server URL without trailing 'team/' when domjudge_enabled is true),
-# e.g. "https://judge.example.com/"
+# URL or hostname of the contest judging system (used by the "Judge System" button in the
+# Firefox guide, and as the DOMjudge server URL without trailing 'team/' when domjudge_enabled
+# is true). May omit http:// or https:// (e.g. "judges.example.com" or "https://judge.example.com/"):
+# when the scheme is omitted, Squid allows autologin/API auth over both HTTP and HTTPS and the
+# active scheme is auto-detected at runtime.
 judge_system_url: ""
 
 # ===== DOMjudge Configuration =====

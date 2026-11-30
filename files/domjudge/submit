@@ -438,6 +438,18 @@ elif 'SUBMITBASEURL' in os.environ:
     baseurl = os.environ['SUBMITBASEURL']
     logging.warning(f"Using '{baseurl}' as defined in the 'SUBMITBASEURL' environment variable. "
                     + "Pass '-u <url>' to override.")
+baseurl_schemeless = False
+if baseurl and '://' not in baseurl:
+    baseurl_schemeless = True
+    baseurl = f'https://{baseurl}'
+elif baseurl and not args.url:
+    try:
+        with open('/icpc/JUDGE_SYSTEM_URL', encoding='utf-8') as f:
+            raw_judge_url = f.read().strip()
+        if raw_judge_url and '://' not in raw_judge_url:
+            baseurl_schemeless = True
+    except OSError:
+        pass
 # Make sure that baseurl terminates with a '/' for later concatenation.
 if baseurl and baseurl[-1:] != '/':
     baseurl += '/'
@@ -452,6 +464,17 @@ else:
     contest_id = ''
 
 contests = read_contests() if baseurl else None
+if not contests and baseurl and baseurl_schemeless:
+    baseurl_lower = baseurl.lower()
+    alt_baseurl = ('http://' + baseurl[8:]) if baseurl_lower.startswith('https://') else (
+        ('https://' + baseurl[7:]) if baseurl_lower.startswith('http://') else ''
+    )
+    if alt_baseurl:
+        prev_baseurl = baseurl
+        baseurl = alt_baseurl
+        contests = read_contests()
+        if not contests:
+            baseurl = prev_baseurl
 if not contests and not args.help:
     logging.warning('Could not obtain active contests.')
 
