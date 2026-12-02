@@ -62,9 +62,10 @@
       MYSQL_PASSWORD: "{{ mysql_password }}"
       MYSQL_DATABASE: "{{ mysql_database }}"
     command: 
-      - "--max-connections={{ max_connections }}"
-      - "--max-allowed-packet={{ mysql_max_allowed_packet }}"
-      - "--innodb-log-file-size={{ mysql_innodb_log_file_size }}"
+      - "--max-connections={{ max_connections | default(1000) }}"
+      - "--max-allowed-packet={{ mysql_max_allowed_packet | default('1G') }}"
+      - "--innodb-log-file-size={{ mysql_innodb_log_file_size | default('2G') }}"
+      - "--innodb-buffer-pool-size={{ mysql_innodb_buffer_pool_size | default('2G') }}"
 
 
 - name: Run DOMserver container with specified environment variables

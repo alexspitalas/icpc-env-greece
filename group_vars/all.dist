@@ -64,8 +64,9 @@ mysql_user: domjudge
 mysql_password: djpw
 max_connections: 1000
 mysql_database: domserver
-mysql_max_allowed_packet: 64M
-mysql_innodb_log_file_size: 128M
+mysql_max_allowed_packet: 1G
+mysql_innodb_log_file_size: 2G
+mysql_innodb_buffer_pool_size: 2G
 
 # Local-only port the domserver container is published on (127.0.0.1:<port> -> container :80).
 # nginx proxies to it; it is never reachable from the network.
@@ -99,7 +100,7 @@ domjudge_process_limit: 128
 # judge_system_url http://<server>:8050 and judgehosts must use DOMSERVER_PORT=8050.
 reverseproxy_port: 8050
 
-nginx_client_max_body_size: 256M
+nginx_client_max_body_size: 512M
 nginx_timeout: 300s
 
 auth_token: "1234"
