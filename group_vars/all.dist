@@ -67,6 +67,38 @@ mysql_database: domserver
 mysql_max_allowed_packet: 64M
 mysql_innodb_log_file_size: 128M
 
+# Local-only port the domserver container is published on (127.0.0.1:<port> -> container :80).
+# nginx proxies to it; it is never reachable from the network.
+domserver_local_port: 8081
+
+# DOMjudge language IDs teams may submit in (all others are disabled for submission).
+# c=C, cpp=C++, java=Java, py3=Python 3 (judged with pypy3), kt=Kotlin. Set to [] to keep DOMjudge defaults.
+domjudge_languages:
+  - c
+  - cpp
+  - java
+  - py3
+  - kt
+
+# Compile flags for DOMjudge's C and C++ compile executables (c/run and cpp/run).
+# Java, Python 3 (PyPy3), and Kotlin already match DOMjudge 9.0.0 defaults.
+domjudge_c_compile_flags: "-g -std=gnu11 -Wall -O2 -static -pipe"
+domjudge_cpp_compile_flags: "-std=gnu++20 -Wall -O2 -static -pipe"
+
+# Additional DOMjudge authentication methods (DOMjudge configuration `auth_methods`).
+# Default ["xheaders"] enables Squid X-DOMjudge-Login/X-DOMjudge-Pass auto-login from
+# contestant images. Set to [] to use only the standard DOMjudge login form.
+domjudge_auth_methods:
+  - xheaders
+
+# Maximum number of processes/threads a submission or compiler may spawn (DOMjudge default: 64).
+# 128 gives extra headroom for Kotlin/Java compiler threads on multi-core judgehosts.
+domjudge_process_limit: 128
+
+# Port the nginx reverse proxy (contest domserver) listens on. Contestant images use
+# judge_system_url http://<server>:8050 and judgehosts must use DOMSERVER_PORT=8050.
+reverseproxy_port: 8050
+
 nginx_client_max_body_size: 256M
 nginx_timeout: 300s
 

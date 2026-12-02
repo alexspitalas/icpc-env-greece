@@ -23,6 +23,19 @@ We will reduce the features of the original image to supports the following:
 * 1gb of ram(2+ recommended)
 * 32gb flash drive(USB3.2 strongly recommended)
 
+## DOMserver Reverse Proxy (port 8050)
+The server runs DOMjudge 9.0.0 (`domjudge/domserver:9.0.0`, matching the judgehost image) behind an nginx
+reverse proxy listening on `reverseproxy_port` (default `8050`, see `group_vars/all.dist`; opened in UFW automatically).
+* `/`, `/public`, `/api`, `/bapctool/` and static assets are reachable without the nginx token (DOMjudge still authenticates API calls).
+* `/jury/`, `/admin/` and every other path require `Authorization: Bearer <auth_token>` (contestant Squid), the judgehost
+  `Basic` credentials, or a request from `127.0.0.1`; otherwise nginx returns `401`.
+* Contestant images must use `judge_system_url: "http://<server-ip>:8050"`, and judgehosts must set `DOMSERVER_PORT="8050"`
+  in `/icpc/scripts/runJudgehosts.sh`.
+* Enabled contest languages (`domjudge_languages`: `c`, `cpp`, `java`, `py3`, `kt`), C/C++ compile flags (`-g -std=gnu11` / `-std=gnu++20`), `domjudge_auth_methods` (`["xheaders"]` for Squid auto-login), and `domjudge_process_limit` (`128`) are configured automatically in DOMjudge at build time.
+* An optional second "online contest" server block (port `1234` -> `127.0.0.1:8080`, no token) is included commented out in
+  `/etc/nginx/sites-available/reverseproxy.conf`.
+* For a server installed on an internal SSD, build the base image with `./create_baseimg.sh --no-usb`.
+
 ## Build Requirements
 * Linux host system
 * qemu, uml-utlities

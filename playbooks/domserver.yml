@@ -53,8 +53,9 @@
     image: mariadb
     state: started
     restart_policy: always
-    ports:
-      - "13306:3306"
+    # Docker-published ports bypass UFW, so bind to localhost only (local admin access only)
+    published_ports:
+      - "127.0.0.1:13306:3306"
     env:
       MYSQL_ROOT_PASSWORD: "{{ mysql_root_password }}"
       MYSQL_USER: "{{ mysql_user }}"
@@ -80,23 +81,146 @@
       MYSQL_ROOT_PASSWORD: "{{ mysql_root_password }}"
     links:
       - dj-mariadb:mariadb
+    # Publish the domserver web port ONLY on localhost. nginx (playbooks/reverseproxy.yml)
+    # proxies to this fixed address, so it no longer depends on the container's Docker IP
+    # (which can change after a reboot/restart). Binding to 127.0.0.1 also prevents
+    # bypassing nginx: Docker-published ports are not filtered by UFW.
+    published_ports:
+      - "127.0.0.1:{{ domserver_local_port | default(8081) }}:80"
 
-- name: Get IP address of domserver container
-  command: docker inspect -f '{% raw %}{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}{% endraw %}' domserver
-  register: domserver_ip_result
-  changed_when: false
-
-- name: Set fact for domserver IP address
+- name: Set fact for the nginx -> domserver upstream address
   set_fact:
-    domserver_ip_address: "{{ domserver_ip_result.stdout }}"
+    domserver_upstream: "127.0.0.1:{{ domserver_local_port | default(8081) }}"
+
+# On first start the domserver container waits for MariaDB and installs the database
+# (creating the secrets below). Wait for that instead of racing it.
+- name: Wait until the DOMjudge database is initialized
+  command: >-
+    docker exec dj-mariadb mariadb -u{{ mysql_user }} -p{{ mysql_password }} {{ mysql_database }}
+    -N -e "SELECT COUNT(*) FROM language"
+  register: dj_language_count
+  until: dj_language_count.rc == 0 and (dj_language_count.stdout | trim | int) > 0
+  retries: 60
+  delay: 5
+  changed_when: false
+  no_log: true
 
 - name: Retrieve Admin Password
   shell: docker exec domserver awk '{print $NF}' /opt/domjudge/domserver/etc/initial_admin_password.secret | tail -n -1
   register: admin_password_result
+  until: admin_password_result.rc == 0 and (admin_password_result.stdout | trim | length) > 0
+  retries: 30
+  delay: 5
+  changed_when: false
 
 - name: Retrieve Judgehost Password
   shell: docker exec domserver awk '{print $NF}' /opt/domjudge/domserver/etc/restapi.secret | tail -n -1
   register: judgehost_password_result
+  until: judgehost_password_result.rc == 0 and (judgehost_password_result.stdout | trim | length) > 0
+  retries: 30
+  delay: 5
+  changed_when: false
+
+# Enable exactly the contest languages for submission (DOMjudge 9 defaults: c, cpp, java,
+# py3 enabled and kt disabled). Compiler VERSIONS come from the judgehost image
+# (judgesImage); this only controls which languages teams may submit in.
+- name: Build the SQL list of enabled DOMjudge languages
+  set_fact:
+    domjudge_languages_sql: "'{{ domjudge_languages | default([]) | map('regex_replace', '[^A-Za-z0-9_]', '') | join(\"','\") }}'"
+
+- name: Enable the configured contest languages in DOMjudge
+  when: domjudge_languages | default([]) | length > 0
+  command: >-
+    docker exec dj-mariadb mariadb -u{{ mysql_user }} -p{{ mysql_password }} {{ mysql_database }}
+    -e "UPDATE language SET allow_submit = (langid IN ({{ domjudge_languages_sql }}))"
+  changed_when: false
+  no_log: true
+
+# Update DOMjudge's C (gnu11 + -g) and C++ (gnu++20) compile executables cleanly by
+# creating a new immutable_executable + executable_file row (matching DOMjudge 9.0.0's
+# ImmutableExecutable::updateHash() formula) whenever the content differs.
+# Java, Python 3 (PyPy3), and Kotlin already match DOMjudge 9.0.0 defaults.
+- name: Configure C and C++ compile scripts in DOMjudge
+  shell: |
+    set -euo pipefail
+    update_exec() {
+      local execid="$1"
+      local script="$2"
+      local fhash ehash cur_hash
+      fhash="$(printf '%s' "$script" | md5sum | awk '{print $1}')"
+      ehash="$(printf '%s' "${fhash}run1" | md5sum | awk '{print $1}')"
+      cur_hash="$(docker exec dj-mariadb mariadb -u"$DJ_USER" -p"$DJ_PASS" "$DJ_DB" -N -e \
+        "SELECT ie.hash FROM executable e JOIN immutable_executable ie ON e.immutable_execid = ie.immutable_execid WHERE e.execid = '${execid}'")"
+      if [ "$cur_hash" = "$ehash" ]; then
+        return 0
+      fi
+      local hex
+      hex="$(printf '%s' "$script" | od -An -tx1 | tr -d ' \n')"
+      docker exec dj-mariadb mariadb -u"$DJ_USER" -p"$DJ_PASS" "$DJ_DB" -e "
+        START TRANSACTION;
+        INSERT INTO immutable_executable (hash) VALUES ('${ehash}');
+        SET @new_id = LAST_INSERT_ID();
+        INSERT INTO executable_file (immutable_execid, filename, ranknumber, file_content, hash, is_executable)
+        VALUES (@new_id, 'run', 0, UNHEX('${hex}'), '${fhash}', 1);
+        UPDATE executable SET immutable_execid = @new_id WHERE execid = '${execid}';
+        COMMIT;
+      "
+      echo "UPDATED:${execid}"
+    }
+
+    C_SCRIPT=$(cat <<'SCRIPT'
+    #!/bin/sh
+    DEST="$1" ; shift
+    MEMLIMIT="$1" ; shift
+    gcc -x c {{ domjudge_c_compile_flags | default('-g -std=gnu11 -Wall -O2 -static -pipe') }} -o "$DEST" "$@" -lm
+    exit $?
+    SCRIPT
+    )
+    CPP_SCRIPT=$(cat <<'SCRIPT'
+    #!/bin/sh
+    DEST="$1" ; shift
+    MEMLIMIT="$1" ; shift
+    g++ -x c++ {{ domjudge_cpp_compile_flags | default('-std=gnu++20 -Wall -O2 -static -pipe') }} -o "$DEST" "$@"
+    exit $?
+    SCRIPT
+    )
+    update_exec c "${C_SCRIPT}"$'\n'
+    update_exec cpp "${CPP_SCRIPT}"$'\n'
+  args:
+    executable: /bin/bash
+  environment:
+    DJ_USER: "{{ mysql_user }}"
+    DJ_PASS: "{{ mysql_password }}"
+    DJ_DB: "{{ mysql_database }}"
+  register: dj_exec_update
+  changed_when: "'UPDATED:' in dj_exec_update.stdout"
+  no_log: true
+
+# Configure DOMjudge DB settings (configuration table stores JSON-encoded values):
+# - auth_methods: ["xheaders"] by default so contestant Squid auto-login works
+# - process_limit: 128 by default for Kotlin/Java compiler thread headroom
+- name: Configure DOMjudge auth_methods and process_limit
+  shell: |
+    set -euo pipefail
+    AUTH_HEX="$(printf '%s' "$DJ_AUTH_JSON" | od -An -tx1 | tr -d ' \n')"
+    docker exec dj-mariadb mariadb -u"$DJ_USER" -p"$DJ_PASS" "$DJ_DB" -e "
+      INSERT INTO configuration (name, value)
+      VALUES ('auth_methods', CONVERT(UNHEX('${AUTH_HEX}') USING utf8mb4))
+      ON DUPLICATE KEY UPDATE value = VALUES(value);
+      INSERT INTO configuration (name, value)
+      VALUES ('process_limit', '${DJ_PROC_LIMIT}')
+      ON DUPLICATE KEY UPDATE value = VALUES(value);
+    "
+  args:
+    executable: /bin/bash
+  environment:
+    DJ_USER: "{{ mysql_user }}"
+    DJ_PASS: "{{ mysql_password }}"
+    DJ_DB: "{{ mysql_database }}"
+    DJ_AUTH_JSON: "{{ (domjudge_auth_methods | default(['xheaders'])) | to_json }}"
+    DJ_PROC_LIMIT: "{{ (domjudge_process_limit | default(128)) | int }}"
+  changed_when: false
+  no_log: true
 
 - name: Create passwords.txt file
   copy:
@@ -106,7 +230,7 @@
     dest: /opt/passwords.txt
 
 - name: Base64 encode judgehost password
-  shell: printf '%s' 'judgehost:{{ judgehost_password_result.stdout | trim }}' | base64
+  shell: printf '%s' 'judgehost:{{ judgehost_password_result.stdout | trim }}' | base64 -w0
   register: judgehost_password_base64
 
 - name: Set fact for judgehost password

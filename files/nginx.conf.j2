@@ -1,69 +1,102 @@
+# Managed by Ansible (playbooks/reverseproxy.yml) - CONTEST domserver, token protected
 server {
-    listen 80;
-    server_name localhost;
+    listen {{ reverseproxy_port | default(8050) }};
+    listen [::]:{{ reverseproxy_port | default(8050) }};
+    server_name _;
+
+    proxy_headers_hash_max_size 1024;
+    proxy_headers_hash_bucket_size 128;
+
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+    # IMPORTANT: Do not add the second $https line here
 
     # Handle static assets WITHOUT authentication
     location ~* \.(css|js|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot|map)$ {
-        proxy_pass http://{{ domserver_ip_address }};
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        # Add caching for performance
+        proxy_pass http://{{ domserver_upstream }};
         expires 5h;
         add_header Cache-Control "public, immutable";
     }
 
     # Allow BAPCtool without authentication
     location ^~ /bapctool/ {
-        proxy_pass http://{{ domserver_ip_address }};
-        proxy_set_header Host             $host;
-        proxy_set_header X-Real-IP        $remote_addr;
-        proxy_set_header X-Forwarded-For  $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://{{ domserver_upstream }};
         auth_basic off;
     }
 
-
-    # Handle API endpoints and sensitive paths WITH authentication  
-    location ~ ^/(api/|jury/|admin/) {
-        # Your existing authentication logic
-        if ($remote_addr = 127.0.0.1) {
-            proxy_pass http://{{ domserver_ip_address }};
-            break;
-        }
-        if ($http_authorization = "Bearer {{ auth_token }}") {
-            proxy_pass http://{{ domserver_ip_address }};
-            break;
-        }
-        if ($http_authorization = "Basic {{ judgehost_auth_token }}") {
-            proxy_pass http://{{ domserver_ip_address }};
-            break;
-        }
-        return 401;
+    # Allow API without NGINX authentication (DOMjudge authenticates API calls itself)
+    location ^~ /api {
+        proxy_pass http://{{ domserver_upstream }};
     }
 
-    #allow localhost or authorized callers, else 401
+    # Allow exact root path so it can redirect visitors to the public scoreboard
+    location = / {
+        proxy_pass http://{{ domserver_upstream }};
+    }
+
+    # Allow public scoreboard without token
+    location ^~ /public {
+        proxy_pass http://{{ domserver_upstream }};
+    }
+
+    # Sensitive paths WITH authentication
+    location ~ ^/(jury/|admin/) {
+        set $auth_ok 0;
+
+        if ($remote_addr = 127.0.0.1) { set $auth_ok 1; }
+        if ($http_authorization = "Bearer {{ auth_token }}") { set $auth_ok 1; }
+        if ($http_authorization = "Basic {{ judgehost_auth_token }}") { set $auth_ok 1; }
+
+        if ($auth_ok = 0) { return 401; }
+
+        # proxy_pass must be OUTSIDE the if blocks
+        proxy_pass http://{{ domserver_upstream }};
+    }
+
+    # Allow localhost or authorized callers, else 401
     location / {
-        if ($remote_addr = 127.0.0.1) {
-            proxy_pass http://{{ domserver_ip_address }};
-            break;
-        }
+        set $auth_ok 0;
 
-        # Check Authorization header for other requests
-        if ($http_authorization = "Bearer {{ auth_token }}") {
-            proxy_pass http://{{ domserver_ip_address }};
-            break;
-        }
+        if ($remote_addr = 127.0.0.1) { set $auth_ok 1; }
+        if ($http_authorization = "Bearer {{ auth_token }}") { set $auth_ok 1; }
+        if ($http_authorization = "Basic {{ judgehost_auth_token }}") { set $auth_ok 1; }
 
-        # Check Authorization header for judgehost requests
-        if ($http_authorization = "Basic {{ judgehost_auth_token }}") {
-            proxy_pass http://{{ domserver_ip_address }};
-            break;
-        }
+        if ($auth_ok = 0) { return 401; }
 
-        # Return 401 Unauthorized if the authorization fails
-        return 401;
+        # proxy_pass must be OUTSIDE the if blocks
+        proxy_pass http://{{ domserver_upstream }};
     }
 }
 
+# ---------------------------------------------------------------------------
+# ONLINE contest (domserver-online on 127.0.0.1:8080), no token.
+# Disabled by default: the playbook does not create a domserver-online container.
+# To enable it, start the second domserver published on 127.0.0.1:8080, uncomment
+# the block below, open the port in UFW (ufw allow 1234/tcp) and reload nginx.
+# ---------------------------------------------------------------------------
+#server {
+#    listen 1234;
+#    listen [::]:1234;
+#    server_name _;
+#
+#    proxy_headers_hash_max_size 1024;
+#    proxy_headers_hash_bucket_size 128;
+#
+#    proxy_set_header Host $host;
+#    proxy_set_header X-Real-IP $remote_addr;
+#    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#    proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+#
+#    # Static assets, cached
+#    location ~* \.(css|js|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot|map)$ {
+#        proxy_pass http://127.0.0.1:8080;
+#        expires 5h;
+#        add_header Cache-Control "public, immutable";
+#    }
+#
+#    location / {
+#        proxy_pass http://127.0.0.1:8080;
+#    }
+#}

@@ -8,3 +8,9 @@
   ufw: state=enabled logging=off 
 - name: Execute firewall script
   command: /icpc/scripts/firewall.sh
+
+- name: allow the nginx reverse proxy port through UFW
+  ufw:
+    rule: allow
+    port: "{{ reverseproxy_port | default(8050) | string }}"
+    proto: tcp

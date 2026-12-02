@@ -175,6 +175,6 @@
       name=/mnt/usbdrive
       src='LABEL=ICPC'
       fstype=vfat
-      opts="defaults,uid=contestant,gid=contestant"
+      opts="defaults,nofail,x-systemd.device-timeout=5s,uid=contestant,gid=contestant"
       state=present
 
