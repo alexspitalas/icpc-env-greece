@@ -4,11 +4,14 @@
 
 # Auto-elevate via sudo if run by an unprivileged user (contestant has NOPASSWD for this script)
 if [ "$(id -u)" -ne 0 ]; then
-    exec sudo "$(readlink -f "$0")" "$@"
+    exec sudo "$(readlink -f "$0")"
 fi
 
+CONTEST_NAME="$(tr -d '\r\n' < /icpc/CONTEST_NAME 2>/dev/null || true)"
+CONTEST_NAME="${CONTEST_NAME:-ICPC}"
+
 echo "=================================================="
-echo "    Refreshing ICPC Contest Network Connection    "
+echo "    Refreshing ${CONTEST_NAME} Contest Network Connection    "
 echo "=================================================="
 
 # 1. Flush local DNS cache in systemd-resolved (if running)
@@ -41,13 +44,23 @@ if [ -f "$ACL_FILE" ]; then
         # Strip leading dot and spaces
         d="${line#"."}"
         d="${d// /}"
+        [ "$d" = "invalid" ] && continue
         [ -n "$d" ] && DOMAINS+=("$d")
     done < "$ACL_FILE"
 fi
 
 # Fallback defaults if ACL file is missing or empty
 if [ ${#DOMAINS[@]} -eq 0 ]; then
-    DOMAINS=("grcpc.gr" "cppreference.com" "docs.python.org" "docs.oracle.com" "domjudge.org")
+    JUDGE_HOST=""
+    if [ -s /icpc/JUDGE_SYSTEM_URL ]; then
+        JUDGE_RAW="$(tr -d '\r\n' < /icpc/JUDGE_SYSTEM_URL 2>/dev/null || true)"
+        JUDGE_HOST="$(printf '%s' "$JUDGE_RAW" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##; s#:[0-9]+$##')"
+    fi
+    if [ -n "$JUDGE_HOST" ]; then
+        DOMAINS=("$JUDGE_HOST")
+    else
+        DOMAINS=("grcpc.gr")
+    fi
 fi
 
 FAILURES=0
@@ -57,12 +70,15 @@ for domain in "${DOMAINS[@]}"; do
     IP=$(getent ahosts "$domain" 2>/dev/null | awk '/STREAM/ { print $1 }' | head -n 1)
     
     # Choose port: 8050 for contest servers (grcpc.gr or local contest IP), standard 80/443 for others
+    # Note: with -w, curl already prints 000 on failure, so don't append `|| echo 000` (that yields "000000").
     if [ "$domain" = "grcpc.gr" ] || [ "$domain" = "150.140.142.30" ]; then
         # Try port 8050 first, fallback to 80
-        HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 4 -x http://127.0.0.1:3128 "http://$domain:8050/" 2>/dev/null || echo "000")
+        HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 4 -x http://127.0.0.1:3128 "http://$domain:8050/" 2>/dev/null)
+        HTTP_CODE="${HTTP_CODE:-000}"
         target_display="$domain:8050"
         if [ "$HTTP_CODE" = "000" ] || [ "$HTTP_CODE" = "502" ] || [ "$HTTP_CODE" = "503" ] || [ "$HTTP_CODE" = "504" ]; then
-            FALLBACK_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 4 -x http://127.0.0.1:3128 "http://$domain/" 2>/dev/null || echo "000")
+            FALLBACK_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 4 -x http://127.0.0.1:3128 "http://$domain/" 2>/dev/null)
+            FALLBACK_CODE="${FALLBACK_CODE:-000}"
             if [ "$FALLBACK_CODE" != "000" ] && [ "$FALLBACK_CODE" != "502" ] && [ "$FALLBACK_CODE" != "503" ] && [ "$FALLBACK_CODE" != "504" ]; then
                 HTTP_CODE="$FALLBACK_CODE"
                 target_display="$domain:80"
@@ -70,7 +86,8 @@ for domain in "${DOMAINS[@]}"; do
         fi
     else
         target_display="$domain"
-        HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 4 -x http://127.0.0.1:3128 "http://$domain/" 2>/dev/null || echo "000")
+        HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 4 -x http://127.0.0.1:3128 "http://$domain/" 2>/dev/null)
+        HTTP_CODE="${HTTP_CODE:-000}"
     fi
 
     ip_info="${IP:-no IP}"

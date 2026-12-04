@@ -1,14 +1,57 @@
 ---
+# ── Single unified Kotlin version across CLI, IntelliJ JPS, IntelliJ stdlib, and Gradle ──
+- name: Set unified Kotlin version (matches IDEA 2025.2.4 New Project wizard default)
+  set_fact:
+    kotlin_version: "2.2.20"
+
 # ── Kotlin standalone compiler ────────────────────────────────────────────────
 - name: install unzip (needed to extract kotlin)
   apt:
     pkg: unzip
     state: present
 
-- name: Install Kotlin
+- name: Check if local Kotlin compiler zip exists in files/
+  stat:
+    path: "files/kotlin-compiler-{{ kotlin_version }}.zip"
+  delegate_to: 127.0.0.1
+  become: false
+  register: local_kotlin_zip
+
+- name: Remove any previous /opt/kotlinc before installing Kotlin {{ kotlin_version }}
+  file:
+    path: /opt/kotlinc
+    state: absent
+
+- name: Install Kotlin {{ kotlin_version }} from local files/ archive
+  when: local_kotlin_zip.stat.exists
   unarchive:
-    src: files/kotlin-compiler-2.2.0.zip
+    src: "files/kotlin-compiler-{{ kotlin_version }}.zip"
     dest: /opt
+
+- name: Download and install Kotlin {{ kotlin_version }} from GitHub Releases (when not in files/)
+  when: not local_kotlin_zip.stat.exists
+  block:
+    - name: Download Kotlin compiler {{ kotlin_version }}
+      get_url:
+        url: "https://github.com/JetBrains/kotlin/releases/download/v{{ kotlin_version }}/kotlin-compiler-{{ kotlin_version }}.zip"
+        dest: "/tmp/kotlin-compiler-{{ kotlin_version }}.zip"
+        mode: '0644'
+      environment:
+        http_proxy: ""
+        https_proxy: ""
+        HTTP_PROXY: ""
+        HTTPS_PROXY: ""
+
+    - name: Extract downloaded Kotlin compiler {{ kotlin_version }}
+      unarchive:
+        src: "/tmp/kotlin-compiler-{{ kotlin_version }}.zip"
+        dest: /opt
+        remote_src: yes
+
+    - name: Remove temporary Kotlin compiler archive
+      file:
+        path: "/tmp/kotlin-compiler-{{ kotlin_version }}.zip"
+        state: absent
 
 - name: create symlinks for kotlin binaries
   file:
@@ -123,53 +166,49 @@
     content: |
       rootProject.name = "offline-seed"
 
-- name: Write seed project build.gradle.kts
-  copy:
-    dest: /tmp/gradle-seed-project/build.gradle.kts
-    content: |
-      plugins {
-          kotlin("jvm") version "2.2.0"
-      }
-      repositories {
-          mavenCentral()
-      }
-      dependencies {
-          implementation(kotlin("stdlib"))
-      }
-      // Custom task: forces all resolvable configurations to actually download
-      // their JARs into the Gradle cache without spawning a Kotlin compiler daemon.
-      tasks.register("resolveDeps") {
-          doLast {
-              configurations
-                  .filter { it.isCanBeResolved }
-                  .forEach { config ->
-                      try {
-                          config.resolve()
-                          println("[seed] resolved: ${config.name}")
-                      } catch (e: Exception) {
-                          logger.warn("[seed] could not resolve ${config.name}: ${e.message}")
-                      }
-                  }
-          }
-      }
-
 - name: Write seed Kotlin source file
   copy:
     dest: /tmp/gradle-seed-project/src/main/kotlin/Main.kt
     content: |
       fun main() = println("hello")
 
-- name: Resolve and cache all Kotlin + Gradle dependencies (no compiler daemon spawned)
-  # Runs a custom 'resolveDeps' task that calls config.resolve() on all resolvable
-  # configurations. This forces Gradle to download all JARs (kotlin-stdlib, KGP, etc.)
-  # into /opt/gradle-home/caches WITHOUT spawning a Kotlin compiler daemon.
-  # The 'dependencies' task only downloads POMs to print the tree — not the JARs.
-  command: >
-    /opt/gradle/gradle-8.14.3/bin/gradle
-    --project-dir /tmp/gradle-seed-project
-    --gradle-user-home /opt/gradle-home
-    --no-daemon
-    resolveDeps
+# Seed Gradle cache for the single unified Kotlin version ({{ kotlin_version }}).
+- name: Resolve and cache Kotlin {{ kotlin_version }} + Gradle dependencies (no compiler daemon spawned)
+  shell: |
+    set -euo pipefail
+    KVER="{{ kotlin_version }}"
+    cat > /tmp/gradle-seed-project/build.gradle.kts <<EOF
+    plugins {
+        kotlin("jvm") version "$KVER"
+    }
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        implementation(kotlin("stdlib"))
+    }
+    tasks.register("resolveDeps") {
+        doLast {
+            configurations
+                .filter { it.isCanBeResolved }
+                .forEach { config ->
+                    try {
+                        config.resolve()
+                        println("[seed $KVER] resolved: \${config.name}")
+                    } catch (e: Exception) {
+                        logger.warn("[seed $KVER] could not resolve \${config.name}: \${e.message}")
+                    }
+                }
+        }
+    }
+    EOF
+    /opt/gradle/gradle-8.14.3/bin/gradle \
+      --project-dir /tmp/gradle-seed-project \
+      --gradle-user-home /opt/gradle-home \
+      --no-daemon \
+      resolveDeps
+  args:
+    executable: /bin/bash
   environment:
     JAVA_HOME: /usr/lib/jvm/java-21-openjdk-amd64
     PATH: /usr/lib/jvm/java-21-openjdk-amd64/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -211,74 +250,93 @@
     mode: '0755'
   become: yes
 
-- name: Pre-download Kotlin standard library for Maven Local (IntelliJ build system)
-  command: >
-    mvn dependency:get
-    -Dartifact="org.jetbrains.kotlin:kotlin-stdlib:{{ item }}"
-    -Dmaven.repo.local="/opt/m2/repository"
-  loop:
-    - "2.2.0"
-    - "2.1.21"
-    - "2.1.10"
-    - "2.1.0"
-    - "2.0.21"
-    - "2.0.0"
-    - "1.9.24"
-  environment:
-    http_proxy: ""
-    https_proxy: ""
-    HTTP_PROXY: ""
-    HTTPS_PROXY: ""
-  become: yes
-  ignore_errors: true
-
-- name: Pre-download Kotlin stdlib jdk8 for Maven Local (IntelliJ build system)
-  command: >
-    mvn dependency:get
-    -Dartifact="org.jetbrains.kotlin:kotlin-stdlib-jdk8:{{ item }}"
-    -Dmaven.repo.local="/opt/m2/repository"
-  loop:
-    - "2.2.0"
-    - "2.1.21"
-    - "2.1.10"
-    - "2.1.0"
-    - "2.0.21"
-    - "2.0.0"
-    - "1.9.24"
-  environment:
-    http_proxy: ""
-    https_proxy: ""
-    HTTP_PROXY: ""
-    HTTPS_PROXY: ""
-  become: yes
-  ignore_errors: true
-
-- name: Pre-download Kotlin reflect for Maven Local (IntelliJ build system)
-  command: >
-    mvn dependency:get
-    -Dartifact="org.jetbrains.kotlin:kotlin-reflect:{{ item }}"
-    -Dmaven.repo.local="/opt/m2/repository"
-  loop:
-    - "2.2.0"
-    - "2.1.21"
-    - "2.1.10"
-    - "2.1.0"
-    - "2.0.21"
-    - "2.0.0"
-    - "1.9.24"
-  environment:
-    http_proxy: ""
-    https_proxy: ""
-    HTTP_PROXY: ""
-    HTTPS_PROXY: ""
-  become: yes
-  ignore_errors: true
-
-- name: Create ~/.m2 symlink in /etc/skel for new team users
+- name: Remove older Kotlin versions from /opt/m2/repository so only Kotlin {{ kotlin_version }} is cached
   file:
-    src: /opt/m2
-    dest: /etc/skel/.m2
-    state: link
+    path: /opt/m2/repository/org/jetbrains/kotlin
+    state: absent
+  become: yes
+
+- name: Pre-download Kotlin {{ kotlin_version }} runtime and JPS compiler artifacts for Maven Local
+  command: >
+    mvn dependency:get
+    -Dartifact="{{ item }}"
+    -Dmaven.repo.local="/opt/m2/repository"
+  loop:
+    - "org.jetbrains.kotlin:kotlin-stdlib:{{ kotlin_version }}"
+    - "org.jetbrains.kotlin:kotlin-stdlib-jdk8:{{ kotlin_version }}"
+    - "org.jetbrains.kotlin:kotlin-reflect:{{ kotlin_version }}"
+    - "org.jetbrains.kotlin:kotlin-jps-plugin:{{ kotlin_version }}"
+    - "org.jetbrains.kotlin:kotlin-dist-for-jps-meta:{{ kotlin_version }}:pom"
+  environment:
+    http_proxy: ""
+    https_proxy: ""
+    HTTP_PROXY: ""
+    HTTPS_PROXY: ""
+  become: yes
+
+- name: Verify Kotlin {{ kotlin_version }} stdlib and JPS compiler artifacts exist in /opt/m2/repository
+  stat:
+    path: "{{ item }}"
+  loop:
+    - "/opt/m2/repository/org/jetbrains/kotlin/kotlin-stdlib/{{ kotlin_version }}/kotlin-stdlib-{{ kotlin_version }}.jar"
+    - "/opt/m2/repository/org/jetbrains/kotlin/kotlin-stdlib-jdk8/{{ kotlin_version }}/kotlin-stdlib-jdk8-{{ kotlin_version }}.jar"
+    - "/opt/m2/repository/org/jetbrains/kotlin/kotlin-jps-plugin/{{ kotlin_version }}/kotlin-jps-plugin-{{ kotlin_version }}.jar"
+    - "/opt/m2/repository/org/jetbrains/kotlin/kotlin-dist-for-jps-meta/{{ kotlin_version }}/kotlin-dist-for-jps-meta-{{ kotlin_version }}.pom"
+    - "/opt/m2/repository/org/jetbrains/kotlin/kotlin-compiler/{{ kotlin_version }}/kotlin-compiler-{{ kotlin_version }}.jar"
+  register: m2_kotlin_verify
+  failed_when: not m2_kotlin_verify.stat.exists
+  become: yes
+
+# Strip Maven remote-origin markers (_remote.repositories / *.lastUpdated) left by
+# `mvn dependency:get`. In offline mode, IntelliJ's Maven Resolver (Aether) refuses to
+# resolve cached JARs if _remote.repositories pins them to an unreachable remote repo.
+- name: Remove Maven _remote.repositories and .lastUpdated markers for offline resolution
+  shell: |
+    find /opt/m2/repository \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete
+  changed_when: false
+  become: yes
+
+- name: Configure Maven offline and local proxy settings in /opt/m2/settings.xml
+  copy:
+    dest: /opt/m2/settings.xml
+    mode: '0644'
+    content: |
+      <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+        <offline>true</offline>
+        <proxies>
+          <proxy>
+            <id>icpc-local-http</id>
+            <active>true</active>
+            <protocol>http</protocol>
+            <host>localhost</host>
+            <port>3128</port>
+            <nonProxyHosts>localhost|127.0.0.1</nonProxyHosts>
+          </proxy>
+          <proxy>
+            <id>icpc-local-https</id>
+            <active>true</active>
+            <protocol>https</protocol>
+            <host>localhost</host>
+            <port>3128</port>
+            <nonProxyHosts>localhost|127.0.0.1</nonProxyHosts>
+          </proxy>
+        </proxies>
+      </settings>
+  become: yes
+
+# Copy /opt/m2 into /etc/skel/.m2 (instead of symlinking to root-owned /opt/m2) so each
+# contestant home gets a writable ~/.m2/repository where IntelliJ's Kotlin configurator
+# (JarRepositoryManager / Maven Resolver) can create lockfiles and resolve kotlin-stdlib-jdk8.
+- name: Remove legacy /etc/skel/.m2 symlink before copying writable Maven cache
+  file:
+    path: /etc/skel/.m2
+    state: absent
+  become: yes
+
+- name: Copy pre-seeded Maven repository into /etc/skel/.m2 for new team users
+  command: cp -a /opt/m2 /etc/skel/.m2
   become: yes
 
 # ── Force offline mode via Gradle init script ─────────────────────────────────

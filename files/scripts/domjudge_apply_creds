@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Synchronize DOMjudge workstation settings from /icpc configuration files.
+
+Reads /icpc/DOMJUDGE_ENABLED, /icpc/JUDGE_SYSTEM_URL, /icpc/DOMJUDGE_CONTEST, and
+/icpc/domjudge_credentials, then updates:
+  - /etc/profile.d/domjudge.sh (SUBMITBASEURL, SUBMITCONTEST)
+  - /etc/squid/autologin.conf (X-DOMjudge-Login / X-DOMjudge-Pass headers for web
+    auto-login, plus HTTP Basic Authorization for /api/ so the `submit` CLI works
+    without storing plaintext credentials in /home/contestant/.netrc)
+  - /etc/squid/acl_allowed_domains.txt (ensures DOMjudge host is whitelisted)
+"""
+
+import argparse
+import base64
+import grp
+import html
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from urllib.parse import urlparse
+
+
+def is_valid_judge_host(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.rstrip(".").split(".")
+    if not labels:
+        return False
+    for label in labels:
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(ch.isalnum() or ch == "-" for ch in label):
+            return False
+    return True
+
+
+def parse_judge_url(raw: str):
+    """Parse a judge URL with an optional http:// or https:// scheme.
+
+    Returns (parsed, explicit_scheme) or (None, False) if invalid.
+    """
+    s = (raw or "").replace("\r", "").replace("\n", "").strip()
+    if not s or any(ord(ch) <= 32 or ord(ch) == 127 or ch in {'"', "'", "\\"} for ch in s):
+        return None, False
+    if "://" in s:
+        parsed = urlparse(s)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None, False
+        explicit = True
+    else:
+        if s.startswith("/") or s.lower() in ("http:", "https:"):
+            return None, False
+        parsed = urlparse(f"https://{s}")
+        explicit = False
+
+    if not parsed.hostname or not is_valid_judge_host(parsed.hostname):
+        return None, False
+    if parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment:
+        return None, False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None, False
+    return parsed, explicit
+
+
+def format_netloc(parsed, scheme: str = "") -> str:
+    """Return canonical lowercase host[:port] matching browser/Squid request URLs."""
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    if port is not None:
+        s = (scheme or "").lower()
+        if (s == "http" and port == 80) or (s == "https" and port == 443):
+            return host
+        return f"{host}:{port}"
+    return host
+
+
+def default_scheme_for_port(port) -> str:
+    if port in (80, 8000, 8050, 8080):
+        return "http"
+    return "https"
+
+
+def detect_judge_scheme(parsed, deadline: float = 3.0) -> str:
+    """Best-effort probe to detect whether a schemeless judge server uses https or http.
+
+    Probes https and http in parallel daemon threads bounded by a hard deadline so
+    unreachable DNS never stalls boot or image builds.
+    """
+    if parsed.port == 80:
+        return "http"
+    if parsed.port == 443:
+        return "https"
+    if os.environ.get("ICPC_SKIP_URL_PROBE", "").strip().lower() in ("1", "true", "yes"):
+        return default_scheme_for_port(parsed.port)
+
+    try:
+        import requests
+        import urllib3
+
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:
+        return default_scheme_for_port(parsed.port)
+
+    results = {}
+    done = threading.Event()
+
+    def probe(scheme: str):
+        try:
+            target = f"{format_netloc(parsed, scheme=scheme)}{parsed.path}".rstrip("/")
+            url = f"{scheme}://{target}/"
+            with requests.get(
+                url,
+                allow_redirects=False,
+                timeout=min(2.5, deadline),
+                verify=False,
+                stream=True,
+                proxies={"http": None, "https": None},
+            ) as resp:
+                results[scheme] = (resp.status_code, resp.headers.get("Location", ""))
+        except Exception:
+            results[scheme] = None
+        finally:
+            https_val = results.get("https")
+            if https_val is not None and https_val[0] < 500:
+                done.set()
+            elif "https" in results and "http" in results:
+                done.set()
+
+    for scheme in ("https", "http"):
+        threading.Thread(target=probe, args=(scheme,), daemon=True).start()
+
+    done.wait(deadline)
+
+    https_res = results.get("https")
+    if https_res is not None and https_res[0] < 500:
+        return "https"
+
+    http_res = results.get("http")
+    if http_res is not None and http_res[0] < 500:
+        status, location = http_res
+        if status in (301, 302, 303, 307, 308) and location.lower().startswith("https://"):
+            return "https"
+        return "http"
+
+    return default_scheme_for_port(parsed.port)
+
+
+def resolve_effective_judge_url(raw_url: str):
+    """Parse raw_url and return (parsed, explicit_scheme, effective_url).
+
+    When raw_url omits http:// or https://, probes the server to determine the active scheme
+    and returns a concrete URL with scheme for tools that require one (submit, guide, bookmarks).
+    """
+    parsed, explicit_scheme = parse_judge_url(raw_url)
+    if not parsed:
+        return None, False, ""
+    if explicit_scheme:
+        scheme = parsed.scheme.lower()
+    else:
+        scheme = detect_judge_scheme(parsed)
+    target = f"{format_netloc(parsed, scheme=scheme)}{parsed.path}".rstrip("/")
+    return parsed, explicit_scheme, f"{scheme}://{target}"
+
+
+def resolve_domjudge_team_name(domjudge_url: str, username: str, password: str, deadline: float = 3.0) -> str:
+    """Best-effort lookup of team display name via DOMjudge /api/user; falls back to username.
+
+    The request runs in a daemon thread with a hard deadline: requests' timeout does not
+    cover DNS resolution, which can otherwise block for 10-20+ seconds when DNS is unreachable.
+    """
+    result = {}
+
+    def worker():
+        try:
+            import requests
+            import urllib3
+
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            api_url = domjudge_url.rstrip("/") + "/api/user"
+            resp = requests.get(
+                api_url,
+                auth=(username, password),
+                timeout=2,
+                verify=False,
+                proxies={"http": None, "https": None},
+            )
+            if resp.status_code == 200:
+                info = resp.json()
+                if isinstance(info, dict):
+                    for key in ("team", "name", "username"):
+                        raw = info.get(key)
+                        if isinstance(raw, dict):
+                            raw = raw.get("display_name") or raw.get("name")
+                        if isinstance(raw, str):
+                            val = raw.strip()
+                            if val:
+                                result["name"] = val
+                                return
+        except Exception:
+            pass
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(deadline)
+    return result.get("name") or username
+
+
+def read_text_stripped(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def is_safe_username(username: str) -> bool:
+    if not username or len(username) > 128:
+        return False
+    return all(33 <= ord(ch) <= 126 and ch not in {'"', "'", "\\", "%"} for ch in username)
+
+
+def read_credentials(path: Path):
+    if not path.exists():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        username = str(data.get("username", "")).strip()
+        password = str(data.get("password", ""))
+        if (
+            is_safe_username(username)
+            and password
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in password)
+        ):
+            return username, password
+    except Exception:
+        pass
+    return None, None
+
+
+def escape_ere(value: str) -> str:
+    special = set(r"\.+*?^$()[]{}|")
+    return "".join(f"\\{ch}" if ch in special else ch for ch in value)
+
+
+def escape_squid_quoted(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+
+def is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def write_if_changed(path: Path, content: str, mode: int, uid: int = -1, gid: int = -1) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    changed = True
+    if path.exists():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                changed = False
+        except OSError:
+            pass
+    if changed:
+        path.write_text(content, encoding="utf-8")
+    os.chmod(path, mode)
+    if os.geteuid() == 0 and (uid != -1 or gid != -1):
+        os.chown(path, uid, gid)
+    return changed
+
+
+def remove_if_exists(path: Path) -> bool:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return True
+    return False
+
+
+def ensure_allowed_domain(acl_path: Path, hostname: str) -> bool:
+    if not acl_path.exists() or not hostname:
+        return False
+    lines = acl_path.read_text(encoding="utf-8").splitlines()
+    for raw in lines:
+        entry = raw.split("#", 1)[0].strip().lower()
+        if not entry:
+            continue
+        host_l = hostname.lower()
+        if entry == host_l:
+            return False
+        if entry.startswith(".") and (host_l == entry[1:] or host_l.endswith(entry)):
+            return False
+
+    new_entry = hostname if is_ip_literal(hostname) else f".{hostname}"
+    filtered_lines = [
+        raw for raw in lines
+        if raw.split("#", 1)[0].strip().lower() not in (".invalid", "invalid")
+    ]
+    updated = "\n".join(filtered_lines + [new_entry]) + "\n"
+    acl_path.write_text(updated, encoding="utf-8")
+    os.chmod(acl_path, 0o644)
+    return True
+
+
+def lookup_uid_gid(user: str, group: str):
+    uid = -1
+    gid = -1
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        pass
+    try:
+        gid = grp.getgrnam(group).gr_gid
+    except KeyError:
+        pass
+    return uid, gid
+
+
+def sync_firefox_bookmarks(
+    effective_url: str,
+    enabled: bool,
+    icpc_dir: Path,
+    scoreboard_url: str = "",
+    scoreboard_label: str = "Global Scoreboard",
+):
+    want_domjudge = bool(enabled and effective_url)
+    want_scoreboard = bool(scoreboard_url)
+    if not want_domjudge and not want_scoreboard:
+        return
+    env_paths = os.environ.get("FIREFOX_POLICIES_PATHS")
+    if env_paths is not None:
+        policy_paths = [Path(p) for p in env_paths.split(":") if p]
+    elif icpc_dir == Path("/icpc"):
+        policy_paths = [
+            Path("/etc/firefox/policies/policies.json"),
+            Path("/usr/lib/firefox/distribution/policies.json"),
+        ]
+    else:
+        policy_paths = []
+
+    for policy_path in policy_paths:
+        if not policy_path.is_file():
+            continue
+        try:
+            data = json.loads(policy_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        policies = data.get("policies")
+        if not isinstance(policies, dict):
+            continue
+        bookmarks = policies.get("Bookmarks")
+        if not isinstance(bookmarks, list):
+            bookmarks = []
+            policies["Bookmarks"] = bookmarks
+
+        updated = False
+        if want_domjudge:
+            found = False
+            for entry in bookmarks:
+                if isinstance(entry, dict) and str(entry.get("Title", "")).lower() == "domjudge":
+                    found = True
+                    if entry.get("URL") != effective_url:
+                        entry["URL"] = effective_url
+                        updated = True
+                    break
+            if not found:
+                bookmarks.append({"Title": "DOMjudge", "URL": effective_url, "Placement": "toolbar"})
+                updated = True
+
+        if want_scoreboard:
+            sb_title = scoreboard_label or "Global Scoreboard"
+            sb_matches = {sb_title.lower(), "global scoreboard"}
+            found_sb = False
+            for entry in bookmarks:
+                if isinstance(entry, dict) and str(entry.get("Title", "")).lower() in sb_matches:
+                    found_sb = True
+                    if entry.get("URL") != scoreboard_url:
+                        entry["URL"] = scoreboard_url
+                        updated = True
+                    if entry.get("Title") != sb_title:
+                        entry["Title"] = sb_title
+                        updated = True
+                    break
+            if not found_sb:
+                bookmarks.append({"Title": sb_title, "URL": scoreboard_url, "Placement": "toolbar"})
+                updated = True
+
+        if updated:
+            write_if_changed(policy_path, json.dumps(data, indent=2) + "\n", 0o644, 0, 0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Apply DOMjudge credentials and environment settings.")
+    parser.add_argument("--reload-squid", action="store_true", help="Restart squid if running and its config changed.")
+    args = parser.parse_args()
+
+    icpc_dir = Path(os.environ.get("ICPC_DIR", "/icpc"))
+    contestant_home = Path(os.environ.get("CONTESTANT_HOME", "/home/contestant"))
+    squid_dir = Path(os.environ.get("SQUID_DIR", "/etc/squid"))
+    profile_d_dir = Path(os.environ.get("PROFILE_D_DIR", "/etc/profile.d"))
+    guide_dir = Path(os.environ.get("GUIDE_DIR", "/htmlfile/documentHtml"))
+
+    enabled = read_text_stripped(icpc_dir / "DOMJUDGE_ENABLED").lower() == "true"
+    domjudge_contest = read_text_stripped(icpc_dir / "DOMJUDGE_CONTEST")
+    judge_system_url = read_text_stripped(icpc_dir / "JUDGE_SYSTEM_URL")
+    parsed_url, explicit_scheme, effective_url = resolve_effective_judge_url(judge_system_url)
+
+    contest_name = read_text_stripped(icpc_dir / "CONTEST_NAME") or "ICPC"
+    guide_title = read_text_stripped(icpc_dir / "GUIDE_TITLE") or f"{contest_name} Environment Guide"
+    judge_label = read_text_stripped(icpc_dir / "JUDGE_BUTTON_LABEL") or "Judge System"
+    scoreboard_url_raw = read_text_stripped(icpc_dir / "SCOREBOARD_URL")
+    scoreboard_label = read_text_stripped(icpc_dir / "SCOREBOARD_BUTTON_LABEL") or "Global Scoreboard"
+    sb_parsed, _, effective_scoreboard_url = resolve_effective_judge_url(scoreboard_url_raw)
+
+    if guide_dir.exists():
+        guide_cfg = {
+            "contestName": contest_name,
+            "guideTitle": guide_title,
+            "judgeUrl": effective_url or judge_system_url,
+            "judgeLabel": judge_label,
+            "scoreboardUrl": effective_scoreboard_url or scoreboard_url_raw,
+            "scoreboardLabel": scoreboard_label,
+            "domjudgeEnabled": enabled,
+        }
+        write_if_changed(
+            guide_dir / "guide-config.js",
+            f"window.ICPC_GUIDE_CONFIG = {json.dumps(guide_cfg)};\n",
+            0o644,
+            0,
+            0,
+        )
+        index_html_path = guide_dir / "index.html"
+        if index_html_path.is_file():
+            try:
+                html_text = index_html_path.read_text(encoding="utf-8")
+                updated_html = re.sub(
+                    r"<title>.*?</title>",
+                    lambda _: f"<title>{html.escape(guide_title)}</title>",
+                    html_text,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+                if updated_html != html_text:
+                    write_if_changed(index_html_path, updated_html, 0o644, 0, 0)
+            except OSError:
+                pass
+
+    sync_firefox_bookmarks(
+        effective_url,
+        enabled,
+        icpc_dir,
+        scoreboard_url=effective_scoreboard_url or scoreboard_url_raw,
+        scoreboard_label=scoreboard_label,
+    )
+
+    profile_path = profile_d_dir / "domjudge.sh"
+    netrc_path = contestant_home / ".netrc"
+    autologin_path = squid_dir / "autologin.conf"
+    acl_path = squid_dir / "acl_allowed_domains.txt"
+
+    _, proxy_gid = lookup_uid_gid("root", "proxy")
+    if proxy_gid == -1:
+        proxy_gid = 0
+
+    # Never keep plaintext DOMjudge credentials in contestant's home directory;
+    # Squid injects API Basic auth on /api/ requests from root:proxy autologin.conf.
+    remove_if_exists(netrc_path)
+
+    squid_changed = False
+
+    if sb_parsed and sb_parsed.hostname and acl_path.exists():
+        squid_changed = ensure_allowed_domain(acl_path, sb_parsed.hostname) or squid_changed
+
+    if not enabled:
+        remove_if_exists(profile_path)
+        if autologin_path.parent.exists():
+            squid_changed = write_if_changed(autologin_path, "# Placeholder\n", 0o640, 0, proxy_gid) or squid_changed
+    else:
+        profile_lines = ["# Auto-generated by domjudge_apply_creds"]
+        if effective_url:
+            submit_url = effective_url.rstrip("/") + "/"
+            profile_lines.append(f"export SUBMITBASEURL={shlex.quote(submit_url)}")
+        if domjudge_contest:
+            profile_lines.append(f"export SUBMITCONTEST={shlex.quote(domjudge_contest)}")
+        write_if_changed(profile_path, "\n".join(profile_lines) + "\n", 0o644, 0, 0)
+
+        username, password = read_credentials(icpc_dir / "domjudge_credentials")
+        hostname = parsed_url.hostname if parsed_url else None
+
+        if hostname and acl_path.exists():
+            squid_changed = ensure_allowed_domain(acl_path, hostname) or squid_changed
+
+        if username and password and hostname and effective_url:
+            print_team_path = icpc_dir / "PRINT_TEAM"
+            team_display = read_text_stripped(print_team_path)
+            if not team_display:
+                team_display = resolve_domjudge_team_name(effective_url, username, password)
+                write_if_changed(print_team_path, team_display + "\n", 0o644, 0, 0)
+            write_if_changed(icpc_dir / "TEAMID", username + "\n", 0o644, 0, 0)
+            write_if_changed(icpc_dir / "TEAMNAME", team_display + "\n", 0o644, 0, 0)
+            write_if_changed(icpc_dir / "TEAM", team_display + "\n", 0o644, 0, 0)
+
+            if autologin_path.parent.exists():
+                prev_autologin = autologin_path.read_text(encoding="utf-8") if autologin_path.exists() else "# Placeholder\n"
+                if (explicit_scheme and parsed_url.scheme.lower() == "https") or (not explicit_scheme and parsed_url.port == 443):
+                    scheme_regex = "https"
+                    netloc_scheme = "https"
+                elif not explicit_scheme and parsed_url.port == 80:
+                    scheme_regex = "http"
+                    netloc_scheme = "http"
+                else:
+                    scheme_regex = "https?"
+                    netloc_scheme = parsed_url.scheme.lower() if explicit_scheme else ""
+                target_no_slash = f"{format_netloc(parsed_url, scheme=netloc_scheme)}{parsed_url.path}".rstrip("/")
+                escaped_target = escape_ere(target_no_slash)
+                login_regex = f"^{scheme_regex}://{escaped_target}/login($|\\?)"
+                api_regex = f"^{scheme_regex}://{escaped_target}/api(/|$|\\?)"
+                b64_pass = base64.b64encode(password.encode("utf-8")).decode("ascii")
+                b64_basic = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+                autologin_content = (
+                    "# Auto-generated by domjudge_apply_creds\n"
+                    f"acl autologin url_regex {login_regex}\n"
+                    f'request_header_add X-DOMjudge-Login "{escape_squid_quoted(username)}" autologin\n'
+                    f'request_header_add X-DOMjudge-Pass "{b64_pass}" autologin\n'
+                    f"acl domjudge_api url_regex {api_regex}\n"
+                    "request_header_access Authorization deny domjudge_api\n"
+                    "request_header_access Authorization allow all\n"
+                    f'request_header_add Authorization "Basic {b64_basic}" domjudge_api\n'
+                )
+                wrote = write_if_changed(autologin_path, autologin_content, 0o640, 0, proxy_gid)
+                if wrote and squid_dir == Path("/etc/squid") and shutil.which("squid"):
+                    check = subprocess.run(
+                        ["squid", "-k", "parse", "-f", "/etc/squid/squid.conf"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                    )
+                    if check.returncode != 0:
+                        write_if_changed(autologin_path, prev_autologin, 0o640, 0, proxy_gid)
+                        wrote = False
+                squid_changed = wrote or squid_changed
+        else:
+            if autologin_path.parent.exists():
+                squid_changed = write_if_changed(autologin_path, "# Placeholder\n", 0o640, 0, proxy_gid) or squid_changed
+
+    if args.reload_squid and squid_changed:
+        res = subprocess.run(["systemctl", "is-active", "--quiet", "squid"], check=False)
+        if res.returncode == 0:
+            reconf = subprocess.run(
+                ["squid", "-k", "reconfigure"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if reconf.returncode != 0:
+                subprocess.run(["systemctl", "restart", "squid"], check=False)
+            else:
+                # Wait briefly so squid finishes reloading before callers (e.g. self_test) connect
+                deadline = time.monotonic() + 3.0
+                time.sleep(0.2)
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection(("127.0.0.1", 3128), timeout=0.5):
+                            break
+                    except OSError:
+                        time.sleep(0.2)
+
+
+if __name__ == "__main__":
+    main()

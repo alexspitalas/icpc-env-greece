@@ -29,7 +29,125 @@
     dest: /opt/jetbrains
     creates: /usr/local/bin/clion
   become: yes
-  when: "'intellij-clion' in devtools and clion_license_key is defined and clion_license_key | length > 0"
+  when: "'intellij-clion' in devtools"
+
+# ── Strip bundled AI / local LLM / ML / MCP / remote-collab & high-impact unused plugins ──
+# Verified across ideaIC-2025.2.4, CLion-2025.2.4, and pycharm-2025.3.6.1 tarballs:
+#   - AI/LLM/ML/MCP: fullLine (offline local LLM, 272-475 MB/IDE), completionMlRanking,
+#     turboComplete, aiplayground (PyCharm 92 MB), mcpserver, ml-llm/ai-assistant/llm/junie,
+#     searchEverywhereMl, marketplaceMl
+#   - Remote collab / sync: cwm-plugin + rider-plugins-clion-radler-cwm (CLion hard-dep on cwm),
+#     settingsSync, station-plugin, remote-dev-server
+#   - High-impact unused bloat: restClient, swagger, clouds-docker-impl/gateway, qodana,
+#     kotlin-jupyter-plugin, jupyter-py-colab-plugin, performanceTesting-async,
+#     vcs-svn/hg/perforce/github/gitlab, localization-ja/ko/zh
+# Frees ~2.5 GB across IDEA + CLion + PyCharm with zero required core-IDE dependencies.
+- name: Remove bundled AI, local LLM, ML, MCP, remote-collab, and high-impact unused plugins from JetBrains IDEs
+  shell: |
+    removed=0
+    for ide_dir in /opt/jetbrains/*; do
+      [ -d "$ide_dir/plugins" ] || continue
+      for p in \
+        fullLine completionMlRanking turboComplete aiplayground \
+        cwm-plugin rider-plugins-clion-radler-cwm settingsSync \
+        ml-llm ai-assistant llm junie \
+        searchEverywhereMl marketplaceMl station-plugin \
+        remote-dev-server clouds-docker-impl clouds-docker-gateway \
+        restClient swagger qodana \
+        kotlin-jupyter-plugin jupyter-py-colab-plugin performanceTesting-async \
+        vcs-svn vcs-hg vcs-perforce vcs-github vcs-github-IU vcs-gitlab vcs-gitlab-IU \
+        localization-ja localization-ko localization-zh; do
+        if [ -e "$ide_dir/plugins/$p" ]; then
+          rm -rf "$ide_dir/plugins/$p"
+          removed=1
+        fi
+      done
+      # Also catch any casing/hyphen variants of Full Line, AI Playground, MCP Server, Copilot, or Junie
+      while IFS= read -r match; do
+        [ -n "$match" ] || continue
+        rm -rf "$match"
+        removed=1
+      done < <(find "$ide_dir/plugins" -maxdepth 1 -mindepth 1 \( -iname 'mcp*' -o -iname '*copilot*' -o -iname '*fullline*' -o -iname '*full-line*' -o -iname '*aiplayground*' -o -iname '*junie*' \) 2>/dev/null)
+    done
+    [ "$removed" -eq 1 ] && echo "removed" || true
+  args:
+    executable: /bin/bash
+  become: yes
+  register: jetbrains_ai_plugins_cleanup
+  changed_when: "'removed' in (jetbrains_ai_plugins_cleanup.stdout | default(''))"
+
+# Modern JetBrains IDEs (2025.2+) load bundled plugin descriptors from the pre-compiled
+# binary index `plugins/plugin-classpath.txt` (format version 2) instead of scanning
+# `plugins/*` directories on disk. If we delete plugin folders without pruning them from
+# `plugin-classpath.txt`, deleted plugins (like fullLine/completionMlRanking) still appear
+# in Settings -> Plugins and deleted plugins (like Qodana) register ghost extensions that
+# throw ClassNotFoundException (e.g. breaking JarRepositoryManager for offline Kotlin).
+- name: Prune deleted plugins from JetBrains plugins/plugin-classpath.txt binary index
+  shell: |
+    python3 - <<'PYEOF'
+    import glob, os, struct, sys
+
+    changed = False
+    for ide_dir in sorted(glob.glob('/opt/jetbrains/*')):
+        plugins_dir = os.path.join(ide_dir, 'plugins')
+        cp_path = os.path.join(plugins_dir, 'plugin-classpath.txt')
+        if not os.path.isfile(cp_path):
+            continue
+        with open(cp_path, 'rb') as fh:
+            data = fh.read()
+        if len(data) < 8:
+            print(f"ERROR: {cp_path} too short ({len(data)} bytes)", file=sys.stderr)
+            sys.exit(1)
+        version, flag = data[0], data[1]
+        if version != 2:
+            print(f"ERROR: Unsupported plugin-classpath.txt format version {version} in {cp_path}", file=sys.stderr)
+            sys.exit(1)
+        pos = 2
+        core_len, = struct.unpack_from('>i', data, pos); pos += 4
+        core_xml = data[pos:pos + core_len]; pos += core_len
+        plugin_count, = struct.unpack_from('>H', data, pos); pos += 2
+        kept = []
+        pruned = []
+        for _ in range(plugin_count):
+            start = pos
+            file_count, = struct.unpack_from('>H', data, pos); pos += 2
+            dir_len, = struct.unpack_from('>H', data, pos); pos += 2
+            dir_name = data[pos:pos + dir_len].decode('utf-8'); pos += dir_len
+            xml_len, = struct.unpack_from('>i', data, pos); pos += 4
+            pos += xml_len
+            for _ in range(file_count):
+                f_len, = struct.unpack_from('>H', data, pos); pos += 2
+                pos += f_len
+            if os.path.isdir(os.path.join(plugins_dir, dir_name)):
+                kept.append(data[start:pos])
+            else:
+                pruned.append(dir_name)
+        if pos != len(data):
+            print(f"ERROR: Unexpected trailing bytes in {cp_path} (pos={pos}, len={len(data)})", file=sys.stderr)
+            sys.exit(1)
+        if pruned:
+            rebuilt = (
+                bytes([version, flag])
+                + struct.pack('>i', core_len)
+                + core_xml
+                + struct.pack('>H', len(kept))
+                + b''.join(kept)
+            )
+            tmp_path = cp_path + '.tmp'
+            with open(tmp_path, 'wb') as fh:
+                fh.write(rebuilt)
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, cp_path)
+            changed = True
+            print(f"pruned {len(pruned)} entries from {cp_path}: {', '.join(sorted(pruned))}")
+    if changed:
+        print("PRUNED_CHANGED")
+    PYEOF
+  args:
+    executable: /bin/bash
+  become: yes
+  register: jetbrains_classpath_prune
+  changed_when: "'PRUNED_CHANGED' in (jetbrains_classpath_prune.stdout | default(''))"
 
 # ── Find installed directories ─────────────────────────────────────────────────
 # Initialize safe defaults first so skipped find tasks don't leave the registered
@@ -45,7 +163,9 @@
 - name: Find IntelliJ IDEA directory
   find:
     paths: /opt/jetbrains
-    patterns: 'ideaIC-*'
+    patterns:
+      - 'ideaIC-*'
+      - 'idea-IC-*'
     file_type: directory
   register: idea_dir
   become: yes
@@ -63,11 +183,13 @@
 - name: Find CLion directory
   find:
     paths: /opt/jetbrains
-    patterns: 'CLion-*'
+    patterns:
+      - 'CLion-*'
+      - 'clion-*'
     file_type: directory
   register: clion_dir
   become: yes
-  when: "'intellij-clion' in devtools and clion_license_key is defined and clion_license_key | length > 0"
+  when: "'intellij-clion' in devtools"
 
 # Re-apply defaults after find tasks in case a skipped task reset the variable
 # to the skipped-task dict (which lacks a 'files' key).
@@ -102,7 +224,7 @@
     dest: /usr/local/bin/clion
     state: link
   become: yes
-  when: "'intellij-clion' in devtools and clion_dir.files | length > 0 and clion_license_key is defined and clion_license_key | length > 0"
+  when: "'intellij-clion' in devtools and clion_dir.files | length > 0"
 
 # ── Create desktop entries ─────────────────────────────────────────────────────
 - name: Create IntelliJ IDEA desktop entry
@@ -127,41 +249,54 @@
     dest: /usr/share/applications/clion.desktop
     mode: '0644'
   become: yes
-  when: "'intellij-clion' in devtools and clion_license_key is defined and clion_license_key | length > 0"
+  when: "'intellij-clion' in devtools"
 
-# ── CLion license ──────────────────────────────────────────────────────────────
+# ── CLion license (optional; CLion is installed even when clion_license_key is empty) ──
 - name: Create CLion config directory
   file:
     path: "/etc/skel/.config/JetBrains/CLion2025.2"
     state: directory
     mode: '0755'
   become: yes
-  when: "'intellij-clion' in devtools and clion_license_key is defined and clion_license_key | length > 0"
+  when: "'intellij-clion' in devtools"
+
+- name: Resolve whether a CLion license key was provided
+  set_fact:
+    clion_has_license_key: "{{ (clion_license_key | default('', true) | string | trim | length) > 0 }}"
 
 # CLion likes a weirdly formatted keyfile (UCS2 encoding with a BOM)
 - name: create a script to configure clion license
   copy:
     dest: /usr/local/bin/clion-license-key-install
-    mode: 0755
+    mode: '0755'
     content: |
       #!/bin/bash
       mkdir -p $HOME/.config/JetBrains/CLion2025.2
       (
         printf '\xFF\xFF';
-        echo -en "<certificate-key>\n{{ clion_license_key | default('') }}" | iconv -f UTF-8 -t UCS2 -
+        echo -en "<certificate-key>\n{{ clion_license_key | default('', true) | trim }}" | iconv -f UTF-8 -t UCS2 -
       ) > $HOME/.config/JetBrains/CLion2025.2/clion.key
-  when: "'intellij-clion' in devtools and clion_license_key is defined and clion_license_key | length > 0"
-
+  when: "'intellij-clion' in devtools and (clion_has_license_key | bool)"
 
 - name: add licensekey script to autostart
   copy:
     dest: /etc/xdg/autostart/clion-license-key-install.desktop
+    mode: '0644'
     content: |
       [Desktop Entry]
       Type=Application
       Exec=/usr/local/bin/clion-license-key-install
       NoDisplay=true
-  when: "'intellij-clion' in devtools and clion_license_key is defined and clion_license_key | length > 0"
+  when: "'intellij-clion' in devtools and (clion_has_license_key | bool)"
+
+- name: remove stale CLion license autostart files when no license key is configured
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /usr/local/bin/clion-license-key-install
+    - /etc/xdg/autostart/clion-license-key-install.desktop
+  when: "not ('intellij-clion' in devtools and (clion_has_license_key | bool))"
 
 # ── IntelliJ Gradle offline pre-configuration ─────────────────────────────────
 # Deploys gradle.xml to the IDE options directory, which tells IntelliJ to:
