@@ -32,6 +32,38 @@
     content: "{{ contest_id }}"
   when: contest_id|default('')|length > 0
 
+- name: write contest branding and visual guide settings
+  copy:
+    dest: "{{ item.dest }}"
+    content: "{{ item.content }}\n"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - dest: /icpc/CONTEST_NAME
+      content: "{{ (contest_name | default('SEERC') | string | trim) or 'ICPC' }}"
+    - dest: /icpc/GUIDE_TITLE
+      content: "{{ (guide_title | default('') | string | trim) or (((contest_name | default('SEERC') | string | trim) or 'ICPC') ~ ' Environment Guide') }}"
+    - dest: /icpc/JUDGE_BUTTON_LABEL
+      content: "{{ (judge_button_label | default('Judge System') | string | trim) or 'Judge System' }}"
+    - dest: /icpc/SCOREBOARD_BUTTON_LABEL
+      content: "{{ (scoreboard_button_label | default('Global Scoreboard') | string | trim) or 'Global Scoreboard' }}"
+
+- name: write scoreboard URL if configured
+  copy:
+    dest: /icpc/SCOREBOARD_URL
+    content: "{{ scoreboard_url | default('') | string | trim }}\n"
+    owner: root
+    group: root
+    mode: '0644'
+  when: scoreboard_url | default('') | string | trim | length > 0
+
+- name: remove scoreboard URL if unset
+  file:
+    path: /icpc/SCOREBOARD_URL
+    state: absent
+  when: scoreboard_url | default('') | string | trim | length == 0
+
 - name: create printfile symlink(to match world finals image)
   file: src=/icpc/scripts/pcpr dest=/icpc/scripts/printfile state=link
 
@@ -143,7 +175,7 @@
 - name: copy icpc default wallpaper
   copy:
     dest: /icpc/wallpaper.png
-    src: files/wallpaper.png
+    src: "{{ (wallpaper_file | default('files/wallpaper.png') | string | trim) or 'files/wallpaper.png' }}"
     mode: '0644'
 
 - name: check if xfce4 backdrops directory exists
@@ -158,6 +190,24 @@
     dest: /usr/share/xfce4/backdrops/xubuntu-wallpaper.png
     state: link
     force: yes
+
+- name: ensure lightdm-gtk-greeter drop-in directory exists
+  file:
+    path: /etc/lightdm/lightdm-gtk-greeter.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: configure lightdm login screen to use the configured contest wallpaper
+  copy:
+    dest: /etc/lightdm/lightdm-gtk-greeter.conf.d/99-icpc-wallpaper.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      [greeter]
+      background=/icpc/wallpaper.png
 
 - name: Copy autostart desktop entry to set wallpaper
   copy:

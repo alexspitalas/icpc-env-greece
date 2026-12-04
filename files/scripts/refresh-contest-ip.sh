@@ -7,8 +7,11 @@ if [ "$(id -u)" -ne 0 ]; then
     exec sudo "$(readlink -f "$0")"
 fi
 
+CONTEST_NAME="$(tr -d '\r\n' < /icpc/CONTEST_NAME 2>/dev/null || true)"
+CONTEST_NAME="${CONTEST_NAME:-ICPC}"
+
 echo "=================================================="
-echo "    Refreshing ICPC Contest Network Connection    "
+echo "    Refreshing ${CONTEST_NAME} Contest Network Connection    "
 echo "=================================================="
 
 # 1. Flush local DNS cache in systemd-resolved (if running)
@@ -41,13 +44,23 @@ if [ -f "$ACL_FILE" ]; then
         # Strip leading dot and spaces
         d="${line#"."}"
         d="${d// /}"
+        [ "$d" = "invalid" ] && continue
         [ -n "$d" ] && DOMAINS+=("$d")
     done < "$ACL_FILE"
 fi
 
 # Fallback defaults if ACL file is missing or empty
 if [ ${#DOMAINS[@]} -eq 0 ]; then
-    DOMAINS=("grcpc.gr")
+    JUDGE_HOST=""
+    if [ -s /icpc/JUDGE_SYSTEM_URL ]; then
+        JUDGE_RAW="$(tr -d '\r\n' < /icpc/JUDGE_SYSTEM_URL 2>/dev/null || true)"
+        JUDGE_HOST="$(printf '%s' "$JUDGE_RAW" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##; s#:[0-9]+$##')"
+    fi
+    if [ -n "$JUDGE_HOST" ]; then
+        DOMAINS=("$JUDGE_HOST")
+    else
+        DOMAINS=("grcpc.gr")
+    fi
 fi
 
 FAILURES=0

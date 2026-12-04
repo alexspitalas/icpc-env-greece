@@ -1,4 +1,33 @@
 ---
+# ===== Contest Branding & Visuals =====
+# Display name of the contest/regional shown across the Firefox Help Guide,
+# desktop shortcut, offline documentation index, Squid block page, setup wizard,
+# and network/self-test utilities (e.g. "SEERC", "GRCPC", "ICPC").
+contest_name: "SEERC"
+
+# Optional custom title for the Firefox Help Guide page (<title> and <h1> heading).
+# Leave empty ("") to automatically use "<contest_name> Environment Guide"
+# (e.g. "SEERC Environment Guide").
+guide_title: ""
+
+# Label for the judging system button shown in the top-right header of the Help Guide
+# (displayed when judge_system_url is set).
+judge_button_label: "Judge System"
+
+# Optional URL and button label for an external/global scoreboard (e.g. multi-site SEERC).
+# When scoreboard_url is non-empty, a second button is shown in the Help Guide header,
+# a Firefox toolbar bookmark is added, and the domain is allowed in Squid.
+# May omit http:// or https:// (same scheme auto-detection as judge_system_url).
+scoreboard_url: ""
+scoreboard_button_label: "Global Scoreboard"
+
+# Desktop and login-screen (LightDM) wallpaper image path (relative to repo root).
+# Bundled options in files/:
+#   - "files/wallpaper.png"            (default contest wallpaper)
+#   - "files/wallpaper_Greek_site.png" (SEERC Greek site wallpaper)
+#   - "files/Ukr_wallpaper.png"        (SEERC Ukraine site wallpaper)
+wallpaper_file: "files/wallpaper.png"
+
 # Configure Timerzone
 icpc_timezone: 'Europe/Athens'
 
@@ -242,9 +271,9 @@ firefox_policies:
 #    - Title: "Global Scoreboard"
 #      URL: "http://scoreboard-seerc.icpc.global"
 #      Placement: "toolbar"
-    - Title: GRCPC
-      URL: "http://grcpc.gr"
-      Placement: "toolbar"
+#    - Title: GRCPC
+#      URL: "http://grcpc.gr"
+#      Placement: "toolbar"
 
 firefox_default_policies:
   # Disable internet checking (it'll fail when the proxy is on so we want to avoid the notification banner)

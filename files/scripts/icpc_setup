@@ -46,6 +46,11 @@ def set_network_backtitle(w: Whiptail, online: bool):
     w.backtitle = f"Network status: {'online' if online else 'offline'}"
 
 
+def contest_setup_title(suffix: str = "") -> str:
+    cname = read_file("/icpc/CONTEST_NAME", "ICPC")
+    return f"{cname} Setup - {suffix}" if suffix else f"{cname} Setup"
+
+
 # ----------------------------------------------------------------------------
 # Network / Wi-Fi helpers
 # ----------------------------------------------------------------------------
@@ -136,7 +141,7 @@ def configure_wifi(w: Whiptail):
     if not interfaces:
         return
 
-    w.title = "ICPC Setup - WiFi Setup"
+    w.title = contest_setup_title("WiFi Setup")
     if len(interfaces) == 1:
         interface = interfaces[0]
     else:
@@ -311,7 +316,7 @@ def configure_print_team(w: Whiptail, force: bool = False):
     if existing and not force:
         return
 
-    w.title = "ICPC Setup - Team Print Header"
+    w.title = contest_setup_title("Team Print Header")
     while True:
         entered, code = w.inputbox(
             msg="Enter the team name to display on printed pages:",
@@ -360,7 +365,7 @@ def configure_domjudge(
     existing_user, existing_pass = read_domjudge_credentials()
 
     if not allow_url_edit and not url_valid:
-        w.title = "ICPC Setup - DOMjudge Configuration"
+        w.title = contest_setup_title("DOMjudge Configuration")
         w.msgbox("DOMjudge URL is not configured.\n\nPlease ask an administrator to configure the server URL.")
         return
 
@@ -369,14 +374,14 @@ def configure_domjudge(
         return
 
     if force and not edit_existing and url_valid and existing_user and existing_pass:
-        w.title = "ICPC Setup - DOMjudge Configuration"
+        w.title = contest_setup_title("DOMjudge Configuration")
         if w.yesno(
             msg=f"DOMjudge credentials are already configured.\n\nURL: {url}\nTeam: {existing_user}\n\nKeep existing DOMjudge settings?",
             default="yes",
         ):
             return
 
-    w.title = "ICPC Setup - DOMjudge Configuration"
+    w.title = contest_setup_title("DOMjudge Configuration")
     url_input = url
     # Never pre-populate or reveal previously saved credentials in contestant creds-only mode.
     username = (existing_user or "") if allow_url_edit else ""
@@ -546,7 +551,7 @@ def configure_domjudge(
 
 
 def welcome(w: Whiptail):
-    w.title = "ICPC Setup - Welcome"
+    w.title = contest_setup_title("Welcome")
     code = w.msgbox(
         "Please answer the following questions to finalize the configuration of your environment.\n\nYou can re-run this script later by executing '/icpc/scripts/icpc_setup -f' as root."
     )
@@ -578,7 +583,7 @@ def main():
     force = bool(args & {"-f", "--force"})
 
     if domjudge_only or domjudge_creds_only:
-        w = Whiptail(title="ICPC Setup - DOMjudge Configuration")
+        w = Whiptail(title=contest_setup_title("DOMjudge Configuration"))
         set_network_backtitle(w, check_network())
         configure_domjudge(
             w,
@@ -600,7 +605,7 @@ def main():
 
     activate_attached_vt()
 
-    w = Whiptail(title="ICPC Setup")
+    w = Whiptail(title=contest_setup_title())
     has_wifi = len(wifi_interfaces()) > 0  # always False when wireless is disabled
 
     network_status = check_network()

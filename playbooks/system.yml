@@ -301,7 +301,7 @@
       APT::Periodic::Update-Package-Lists "0";
       APT::Periodic::Unattended-Upgrade "0";
 
-- name: build effective firefox policies (add DOMjudge bookmark if enabled and missing)
+- name: build effective firefox policies (add DOMjudge and scoreboard bookmarks if configured)
   set_fact:
     effective_firefox_policies: >-
       {%- set base = firefox_default_policies | combine(firefox_policies) -%}
@@ -316,10 +316,20 @@
         {%- set js_bookmark_url = '' -%}
       {%- endif -%}
       {%- if (domjudge_enabled | default(false)) and (js_bookmark_url | length > 0) and (not has_dj) -%}
-        {{ base | combine({'Bookmarks': bookmarks + [{'Title': 'DOMjudge', 'URL': js_bookmark_url, 'Placement': 'toolbar'}]}) }}
-      {%- else -%}
-        {{ base }}
+        {%- set bookmarks = bookmarks + [{'Title': 'DOMjudge', 'URL': js_bookmark_url, 'Placement': 'toolbar'}] -%}
       {%- endif -%}
+      {%- set sb_raw = scoreboard_url | default('') | trim -%}
+      {%- set sb_label = (scoreboard_button_label | default('Global Scoreboard') | string | trim) or 'Global Scoreboard' -%}
+      {%- if sb_raw -%}
+        {%- set sb_has_scheme = '://' in sb_raw -%}
+        {%- set sb_port = ((sb_raw if sb_has_scheme else ('https://' ~ sb_raw)) | urlsplit('port')) | default(none, true) -%}
+        {%- set sb_bookmark_url = sb_raw if sb_has_scheme else (('http://' if (sb_port and (sb_port | int) in [80, 8000, 8050, 8080]) else 'https://') ~ sb_raw) -%}
+        {%- set has_sb = bookmarks | selectattr('Title', 'defined') | selectattr('Title', 'match', '(?i)^(' ~ (sb_label | regex_escape) ~ '|global scoreboard)$') | list | length > 0 -%}
+        {%- if not has_sb -%}
+          {%- set bookmarks = bookmarks + [{'Title': sb_label, 'URL': sb_bookmark_url, 'Placement': 'toolbar'}] -%}
+        {%- endif -%}
+      {%- endif -%}
+      {{ base | combine({'Bookmarks': bookmarks}) }}
 
 - name: ensure firefox policies directories exist
   file:

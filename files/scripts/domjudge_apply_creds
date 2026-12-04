@@ -13,11 +13,13 @@ Reads /icpc/DOMJUDGE_ENABLED, /icpc/JUDGE_SYSTEM_URL, /icpc/DOMJUDGE_CONTEST, an
 import argparse
 import base64
 import grp
+import html
 import ipaddress
 import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shlex
 import shutil
 import socket
@@ -308,7 +310,11 @@ def ensure_allowed_domain(acl_path: Path, hostname: str) -> bool:
             return False
 
     new_entry = hostname if is_ip_literal(hostname) else f".{hostname}"
-    updated = "\n".join(lines + [new_entry]) + "\n"
+    filtered_lines = [
+        raw for raw in lines
+        if raw.split("#", 1)[0].strip().lower() not in (".invalid", "invalid")
+    ]
+    updated = "\n".join(filtered_lines + [new_entry]) + "\n"
     acl_path.write_text(updated, encoding="utf-8")
     os.chmod(acl_path, 0o644)
     return True
@@ -328,8 +334,16 @@ def lookup_uid_gid(user: str, group: str):
     return uid, gid
 
 
-def sync_firefox_domjudge_bookmark(effective_url: str, enabled: bool, icpc_dir: Path):
-    if not enabled or not effective_url:
+def sync_firefox_bookmarks(
+    effective_url: str,
+    enabled: bool,
+    icpc_dir: Path,
+    scoreboard_url: str = "",
+    scoreboard_label: str = "Global Scoreboard",
+):
+    want_domjudge = bool(enabled and effective_url)
+    want_scoreboard = bool(scoreboard_url)
+    if not want_domjudge and not want_scoreboard:
         return
     env_paths = os.environ.get("FIREFOX_POLICIES_PATHS")
     if env_paths is not None:
@@ -360,17 +374,37 @@ def sync_firefox_domjudge_bookmark(effective_url: str, enabled: bool, icpc_dir: 
             policies["Bookmarks"] = bookmarks
 
         updated = False
-        found = False
-        for entry in bookmarks:
-            if isinstance(entry, dict) and str(entry.get("Title", "")).lower() == "domjudge":
-                found = True
-                if entry.get("URL") != effective_url:
-                    entry["URL"] = effective_url
-                    updated = True
-                break
-        if not found:
-            bookmarks.append({"Title": "DOMjudge", "URL": effective_url, "Placement": "toolbar"})
-            updated = True
+        if want_domjudge:
+            found = False
+            for entry in bookmarks:
+                if isinstance(entry, dict) and str(entry.get("Title", "")).lower() == "domjudge":
+                    found = True
+                    if entry.get("URL") != effective_url:
+                        entry["URL"] = effective_url
+                        updated = True
+                    break
+            if not found:
+                bookmarks.append({"Title": "DOMjudge", "URL": effective_url, "Placement": "toolbar"})
+                updated = True
+
+        if want_scoreboard:
+            sb_title = scoreboard_label or "Global Scoreboard"
+            sb_matches = {sb_title.lower(), "global scoreboard"}
+            found_sb = False
+            for entry in bookmarks:
+                if isinstance(entry, dict) and str(entry.get("Title", "")).lower() in sb_matches:
+                    found_sb = True
+                    if entry.get("URL") != scoreboard_url:
+                        entry["URL"] = scoreboard_url
+                        updated = True
+                    if entry.get("Title") != sb_title:
+                        entry["Title"] = sb_title
+                        updated = True
+                    break
+            if not found_sb:
+                bookmarks.append({"Title": sb_title, "URL": scoreboard_url, "Placement": "toolbar"})
+                updated = True
+
         if updated:
             write_if_changed(policy_path, json.dumps(data, indent=2) + "\n", 0o644, 0, 0)
 
@@ -391,10 +425,21 @@ def main():
     judge_system_url = read_text_stripped(icpc_dir / "JUDGE_SYSTEM_URL")
     parsed_url, explicit_scheme, effective_url = resolve_effective_judge_url(judge_system_url)
 
+    contest_name = read_text_stripped(icpc_dir / "CONTEST_NAME") or "ICPC"
+    guide_title = read_text_stripped(icpc_dir / "GUIDE_TITLE") or f"{contest_name} Environment Guide"
+    judge_label = read_text_stripped(icpc_dir / "JUDGE_BUTTON_LABEL") or "Judge System"
+    scoreboard_url_raw = read_text_stripped(icpc_dir / "SCOREBOARD_URL")
+    scoreboard_label = read_text_stripped(icpc_dir / "SCOREBOARD_BUTTON_LABEL") or "Global Scoreboard"
+    sb_parsed, _, effective_scoreboard_url = resolve_effective_judge_url(scoreboard_url_raw)
+
     if guide_dir.exists():
         guide_cfg = {
+            "contestName": contest_name,
+            "guideTitle": guide_title,
             "judgeUrl": effective_url or judge_system_url,
-            "judgeLabel": "Judge System",
+            "judgeLabel": judge_label,
+            "scoreboardUrl": effective_scoreboard_url or scoreboard_url_raw,
+            "scoreboardLabel": scoreboard_label,
             "domjudgeEnabled": enabled,
         }
         write_if_changed(
@@ -404,8 +449,29 @@ def main():
             0,
             0,
         )
+        index_html_path = guide_dir / "index.html"
+        if index_html_path.is_file():
+            try:
+                html_text = index_html_path.read_text(encoding="utf-8")
+                updated_html = re.sub(
+                    r"<title>.*?</title>",
+                    lambda _: f"<title>{html.escape(guide_title)}</title>",
+                    html_text,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+                if updated_html != html_text:
+                    write_if_changed(index_html_path, updated_html, 0o644, 0, 0)
+            except OSError:
+                pass
 
-    sync_firefox_domjudge_bookmark(effective_url, enabled, icpc_dir)
+    sync_firefox_bookmarks(
+        effective_url,
+        enabled,
+        icpc_dir,
+        scoreboard_url=effective_scoreboard_url or scoreboard_url_raw,
+        scoreboard_label=scoreboard_label,
+    )
 
     profile_path = profile_d_dir / "domjudge.sh"
     netrc_path = contestant_home / ".netrc"
@@ -421,6 +487,9 @@ def main():
     remove_if_exists(netrc_path)
 
     squid_changed = False
+
+    if sb_parsed and sb_parsed.hostname and acl_path.exists():
+        squid_changed = ensure_allowed_domain(acl_path, sb_parsed.hostname) or squid_changed
 
     if not enabled:
         remove_if_exists(profile_path)

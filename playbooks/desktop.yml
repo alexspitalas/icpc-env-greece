@@ -6,7 +6,7 @@
 
 - name: Create desktop shortcut templates
   copy:
-    dest: "/root/DesktopTemplates/{{ item.name }}.desktop"
+    dest: "/root/DesktopTemplates/{{ item.filename | default(item.name) }}.desktop"
     mode: '0755'
     content: |
       [Desktop Entry]
@@ -16,7 +16,7 @@
       Type=Application
       Terminal=false
   loop:
-    - { name: 'Guide', exec: 'firefox /htmlfile/documentHtml/index.html', icon: 'firefox' }
+    - { filename: 'Guide', name: "{{ ((contest_name | default('SEERC') | string | trim) or 'ICPC') ~ ' Guide' }}", exec: 'firefox /htmlfile/documentHtml/index.html', icon: 'firefox' }
 
 # Keep utility launchers out of sight on the main Desktop (placed in ~/Documents/System Tools instead),
 # and remove duplicate Firefox desktop icon (Guide already opens Firefox to the guide homepage).

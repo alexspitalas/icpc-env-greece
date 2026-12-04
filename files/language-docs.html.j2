@@ -1,7 +1,9 @@
+{% set cname = (contest_name | default('SEERC') | string | trim) or 'ICPC' %}
 <!DOCTYPE html>
 <html>
-<head><title>Language Documentation</title></head>
+<head><title>{{ cname | e }} - Language Documentation</title></head>
 <body>
+<h1>{{ cname | e }} - Local Documentation</h1>
 
 {% for k,v in lang_docs.items() %}
 <h2>{{ k }}</h2>

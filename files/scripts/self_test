@@ -51,6 +51,11 @@ function check_service() {
 }
 
 echo "${BLUE}System Configuration${RESET}"
+CONTEST_NAME="$(cat /icpc/CONTEST_NAME 2>/dev/null | head -n1)"
+if [ -n "$CONTEST_NAME" ]; then
+  print_check "Contest"
+  echo "$CONTEST_NAME"
+fi
 CONTESTID="$(cat /icpc/DOMJUDGE_CONTEST /icpc/CONTEST 2>/dev/null | head -n1)"
 if [ -n "$CONTESTID" ] && [ "$CONTESTID" != "demo" ]; then
   print_check "Contest ID"
@@ -208,7 +213,7 @@ if [ -f /etc/systemd/system/node_exporter.service ]; then
 fi
 
 print_check "Testing access to google is blocked with a proxy error"
-curl -s -m 8 --proxy http://127.0.0.1:3128 http://google.com 2>/dev/null | grep "<h1>Access Denied</h1>" > /dev/null
+curl -s -m 8 --proxy http://127.0.0.1:3128 http://google.com 2>/dev/null | grep -E "<h1>([^<]* - )?Access Denied</h1>" > /dev/null
 check_return $?
 
 # --- Reachability of the judge system and allowed domains through squid ---
@@ -291,11 +296,20 @@ if [ -s /icpc/JUDGE_SYSTEM_URL ]; then
   CONN_COUNT=$((CONN_COUNT + 1))
 fi
 
+if [ -s /icpc/SCOREBOARD_URL ]; then
+  SBURL="$(cat /icpc/SCOREBOARD_URL 2>/dev/null)"
+  SBKIND="$(cat /icpc/SCOREBOARD_BUTTON_LABEL 2>/dev/null | head -n1)"
+  SBKIND="${SBKIND:-Global Scoreboard}"
+  check_url_to_file "$CONN_TMP/$CONN_COUNT" "$SBKIND" "$SBURL" &
+  CONN_COUNT=$((CONN_COUNT + 1))
+fi
+
 if [ -f /etc/squid/acl_allowed_domains.txt ]; then
   while IFS= read -r line; do
     domain="$(printf '%s' "${line%%#*}" | tr -d '[:space:]')"
     domain="${domain#.}"
     [ -z "$domain" ] && continue
+    [ "$domain" = "invalid" ] && continue
     check_domain_to_file "$CONN_TMP/$CONN_COUNT" "$domain" &
     CONN_COUNT=$((CONN_COUNT + 1))
   done < /etc/squid/acl_allowed_domains.txt
