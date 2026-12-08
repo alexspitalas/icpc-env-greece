@@ -61,11 +61,13 @@
       MYSQL_USER: "{{ mysql_user }}"
       MYSQL_PASSWORD: "{{ mysql_password }}"
       MYSQL_DATABASE: "{{ mysql_database }}"
-    command: 
+    command:
       - "--max-connections={{ max_connections | default(1000) }}"
       - "--max-allowed-packet={{ mysql_max_allowed_packet | default('1G') }}"
       - "--innodb-log-file-size={{ mysql_innodb_log_file_size | default('2G') }}"
       - "--innodb-buffer-pool-size={{ mysql_innodb_buffer_pool_size | default('2G') }}"
+      # Required by DOMjudge on MariaDB 11.6+ (https://github.com/DOMjudge/domjudge/issues/2848)
+      - "--innodb-snapshot-isolation=OFF"
 
 
 - name: Run DOMserver container with specified environment variables
